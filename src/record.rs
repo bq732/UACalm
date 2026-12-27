@@ -1,0 +1,154 @@
+//! Per-record configuration (`record.ini`) read by the three runtime executables.
+//!
+//! Layout (there is NO fixed absolute location — the manager copies the executables into
+//! `<anywhere>\records\<record-id>\`; whatever directory the executables sit in is the record
+//! directory):
+//!
+//!   <record dir>\
+//!       SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
+//!       record.ini      ← this file (admin-only writable, together with the directory)
+//!       启动目标\        ← launch targets (relative path argument base)
+//!
+//! Two modes:
+//!   * `mode=password`    (default) dedicated local admin account + stored-password task A
+//!                        (LauncherHelper) + SYSTEM task B (SessionLauncher /admin /task);
+//!   * `mode=interactive` single interactive user task (SessionLauncher /self), target is
+//!                        launched directly with the user's own elevated token; `helper_task`
+//!                        is empty/unused.
+//!
+//! At startup every runtime executable verifies that its own directory is admin-only
+//! writable (owner SYSTEM/Administrators/TrustedInstaller, no write-like ACE for anyone
+//! else), then loads `record.ini` from that same directory. There is no legacy fallback:
+//! missing or incomplete `record.ini` is a hard failure.
+
+use std::path::Path;
+
+pub const RECORD_FILE: &str = "record.ini";
+pub const MODE_PASSWORD: &str = "password";
+pub const MODE_INTERACTIVE: &str = "interactive";
+
+#[derive(Clone, Debug)]
+pub struct RecordConfig {
+    pub id: String,
+    pub name: String,
+    /// Dedicated / existing admin account that owns the elevated token (or, in interactive
+    /// mode, the logged-on admin account whose elevated token runs the target).
+    pub admin_account: String,
+    /// Scheduled task that starts LauncherHelper.exe on demand (password mode only).
+    pub helper_task: String,
+    /// SYSTEM scheduled task (password mode) or the single interactive task (interactive mode)
+    /// that SessionTrigger asks Task Scheduler to run.
+    pub game_task: String,
+    /// `password` or `interactive`.
+    pub mode: String,
+}
+
+impl RecordConfig {
+    pub fn is_interactive(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
+    }
+
+    /// Parse a simple `key=value` file (UTF-8, `#` comments, unknown keys ignored).
+    /// Missing keys stay empty/default; `load` rejects incomplete configs.
+    pub fn parse(s: &str) -> RecordConfig {
+        let mut c = RecordConfig {
+            id: String::new(),
+            name: String::new(),
+            admin_account: String::new(),
+            helper_task: String::new(),
+            game_task: String::new(),
+            mode: MODE_PASSWORD.to_string(),
+        };
+        for line in s.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim().to_string();
+            match k.trim() {
+                "id" if !v.is_empty() => c.id = v,
+                "name" if !v.is_empty() => c.name = v,
+                "admin_account" if !v.is_empty() => c.admin_account = v,
+                "helper_task" if !v.is_empty() => c.helper_task = v,
+                "game_task" if !v.is_empty() => c.game_task = v,
+                "mode" if !v.is_empty() => c.mode = v,
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn to_ini(&self) -> String {
+        format!(
+            "id={}\nname={}\nmode={}\nadmin_account={}\nhelper_task={}\ngame_task={}\n",
+            self.id, self.name, self.mode, self.admin_account, self.helper_task, self.game_task
+        )
+    }
+
+    pub fn load(path: &Path) -> Result<RecordConfig, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+        let c = RecordConfig::parse(&text);
+        if !c.mode.eq_ignore_ascii_case(MODE_PASSWORD)
+            && !c.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
+        {
+            return Err(format!(
+                "'{}' has unknown mode '{}' (expected '{}' or '{}')",
+                path.display(),
+                c.mode,
+                MODE_PASSWORD,
+                MODE_INTERACTIVE
+            ));
+        }
+        let interactive = c.is_interactive();
+        let mut missing = Vec::new();
+        if c.id.is_empty() {
+            missing.push("id");
+        }
+        if c.name.is_empty() {
+            missing.push("name");
+        }
+        if c.admin_account.is_empty() {
+            missing.push("admin_account");
+        }
+        if !interactive && c.helper_task.is_empty() {
+            missing.push("helper_task");
+        }
+        if c.game_task.is_empty() {
+            missing.push("game_task");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "'{}' is incomplete (missing: {}) — create the record with ElevatorManager.exe",
+                path.display(),
+                missing.join(", ")
+            ));
+        }
+        Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_roundtrip_and_mode_default() {
+        let c = RecordConfig::parse("id=r1\nname=n\nadmin_account=u\nhelper_task=h\ngame_task=g\n");
+        assert_eq!(c.mode, MODE_PASSWORD);
+        assert!(!c.is_interactive());
+        let c2 = RecordConfig::parse(&c.to_ini());
+        assert_eq!(c2.mode, MODE_PASSWORD);
+        assert_eq!(c2.helper_task, "h");
+
+        let i = RecordConfig::parse("id=r2\nname=n\nmode=interactive\nadmin_account=u\ngame_task=g\n");
+        assert!(i.is_interactive());
+        assert!(i.helper_task.is_empty());
+        let i2 = RecordConfig::parse(&i.to_ini());
+        assert!(i2.is_interactive());
+        assert_eq!(i2.game_task, "g");
+    }
+}

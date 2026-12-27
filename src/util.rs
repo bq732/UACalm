@@ -1,0 +1,1507 @@
+//! Shared helpers: wide strings, logging, command-line quoting, process / token / session queries.
+
+use crate::win::*;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+
+/// Encode a &str as UTF-16 with a trailing NUL.
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Decode a NUL-terminated (or fixed-size) UTF-16 buffer.
+pub fn from_wide_slice(s: &[u16]) -> String {
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    String::from_utf16_lossy(&s[..end])
+}
+
+/// Decode a UTF-16 string by pointer (stops at NUL).
+pub fn from_wide_ptr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}
+
+pub fn last_error_string() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+
+pub fn win32_error_string(code: u32) -> String {
+    std::io::Error::from_raw_os_error(code as i32).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Paths / time
+// ---------------------------------------------------------------------------
+
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Local time "HH:MM:SS.mmm" (via GetLocalTime, no external crate).
+pub fn now_hms() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logger
+// ---------------------------------------------------------------------------
+
+struct Logger {
+    debug: bool,
+    file: Mutex<Option<File>>,
+}
+
+static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+/// Enable logging. With `debug == true`, lines are also appended (never truncated —
+/// the self-relaunched SYSTEM process opens the same file) to `session-launcher.log`
+/// next to the executable.
+pub fn init_logger(debug: bool) {
+    let path = exe_dir().join("session-launcher.log");
+    let file = if debug {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()
+    } else {
+        None
+    };
+    let _ = LOGGER.set(Logger {
+        debug,
+        file: Mutex::new(file),
+    });
+}
+
+/// Print to stdout (errors ignored: a SYSTEM scheduled task may have no console)
+/// and, in debug mode, append to the log file next to the exe.
+pub fn log(msg: &str) {
+    let line = format!("[{}] {}", now_hms(), msg);
+    let _ = writeln!(std::io::stdout(), "{}", line);
+    if let Some(l) = LOGGER.get() {
+        if l.debug {
+            if let Ok(mut guard) = l.file.lock() {
+                if let Some(f) = guard.as_mut() {
+                    let _ = writeln!(f, "{}", line);
+                    let _ = f.flush();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command line quoting (CommandLineToArgvW rules)
+// ---------------------------------------------------------------------------
+
+/// Append one argument to a command line, quoting/escaping it if necessary.
+pub fn quote_into(arg: &[u16], out: &mut Vec<u16>) {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs_quotes {
+        out.extend_from_slice(arg);
+        return;
+    }
+    let quote = b'"' as u16;
+    let backslash = b'\\' as u16;
+    out.push(quote);
+    let mut backslashes = 0usize;
+    for &c in arg {
+        if c == backslash {
+            backslashes += 1;
+        } else if c == quote {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(backslash);
+            }
+            out.push(quote);
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(backslash);
+            }
+            backslashes = 0;
+            out.push(c);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(backslash);
+    }
+    out.push(quote);
+}
+
+/// Join wide arguments into a NUL-terminated command line.
+pub fn join_args(args: &[Vec<u16>]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(b' ' as u16);
+        }
+        quote_into(a, &mut out);
+    }
+    out.push(0);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Processes / sessions
+// ---------------------------------------------------------------------------
+
+pub struct ProcEntry {
+    pub pid: u32,
+    pub name: String,
+}
+
+pub fn snapshot_processes() -> Vec<ProcEntry> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                out.push(ProcEntry {
+                    pid: pe.th32ProcessID,
+                    name: from_wide_slice(&pe.szExeFile),
+                });
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+pub fn process_session_id(pid: u32) -> Option<u32> {
+    let mut s = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut s) } != 0 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Full image path of a process handle (requires PROCESS_QUERY_LIMITED_INFORMATION).
+pub fn process_image_path(h_process: HANDLE) -> Option<String> {
+    unsafe {
+        let mut buf = vec![0u16; 32768];
+        let mut size = buf.len() as u32;
+        if QueryFullProcessImageNameW(h_process, 0, buf.as_mut_ptr(), &mut size) == 0 {
+            return None;
+        }
+        if size == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    }
+}
+
+pub fn current_session_id() -> u32 {
+    process_session_id(unsafe { GetCurrentProcessId() }).unwrap_or(0)
+}
+
+/// User name owning the given session ("" if none / unknown).
+pub fn session_user_name(session: u32) -> String {
+    unsafe {
+        let mut buf: *mut u16 = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            std::ptr::null_mut(),
+            session,
+            WTS_USER_NAME_CLASS,
+            &mut buf,
+            &mut bytes,
+        ) == 0
+        {
+            return String::new();
+        }
+        let name = if buf.is_null() {
+            String::new()
+        } else {
+            from_wide_ptr(buf)
+        };
+        WTSFreeMemory(buf as *mut c_void);
+        name
+    }
+}
+
+pub fn has_logged_on_user(session: u32) -> bool {
+    if session == u32::MAX {
+        return false;
+    }
+    !session_user_name(session).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Tokens / SIDs
+// ---------------------------------------------------------------------------
+
+fn open_own_token(access: u32) -> Option<HANDLE> {
+    let mut tok: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut tok) } != 0 && !tok.is_null() {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+/// True when the current process runs as NT AUTHORITY\SYSTEM (S-1-5-18).
+pub fn is_system() -> bool {
+    match open_own_token(TOKEN_QUERY) {
+        Some(tok) => {
+            let r = token_user_sid_string(tok).as_deref() == Some("S-1-5-18");
+            unsafe { CloseHandle(tok) };
+            r
+        }
+        None => false,
+    }
+}
+
+pub fn current_elevated() -> bool {
+    match open_own_token(TOKEN_QUERY) {
+        Some(tok) => {
+            let r = token_is_elevated(tok);
+            unsafe { CloseHandle(tok) };
+            r
+        }
+        None => false,
+    }
+}
+
+pub fn current_account_name() -> Option<String> {
+    let tok = open_own_token(TOKEN_QUERY)?;
+    let r = token_account_name(tok).map(|a| a.full());
+    unsafe { CloseHandle(tok) };
+    r
+}
+
+pub struct AccountName {
+    pub name: String,
+    pub domain: String,
+}
+
+impl AccountName {
+    pub fn full(&self) -> String {
+        if self.domain.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}\\{}", self.domain, self.name)
+        }
+    }
+}
+
+/// Copy of the token's user SID bytes (caller frees by dropping the Vec).
+pub fn token_user_sid_bytes(token: HANDLE) -> Option<Vec<u8>> {
+    unsafe {
+        let mut len = 0u32;
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        );
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0usize; (len as usize + 7) / 8];
+        if GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            len,
+            &mut len,
+        ) == 0
+        {
+            return None;
+        }
+        // TOKEN_USER { SID_AND_ATTRIBUTES User; } — first field is the SID pointer.
+        let sid_ptr = *(buf.as_ptr() as *const PSID);
+        if sid_ptr.is_null() {
+            return None;
+        }
+        let sid_len = GetLengthSid(sid_ptr) as usize;
+        if sid_len == 0 {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(sid_ptr as *const u8, sid_len).to_vec())
+    }
+}
+
+pub fn sid_to_string(sid: *const c_void) -> Option<String> {
+    unsafe {
+        let mut p: LPWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid as PSID, &mut p) == 0 || p.is_null() {
+            return None;
+        }
+        let s = from_wide_ptr(p);
+        LocalFree(p as *mut c_void);
+        Some(s)
+    }
+}
+
+pub fn token_user_sid_string(token: HANDLE) -> Option<String> {
+    token_user_sid_bytes(token).and_then(|b| sid_to_string(b.as_ptr() as *const c_void))
+}
+
+pub fn token_account_name(token: HANDLE) -> Option<AccountName> {
+    let sid = token_user_sid_bytes(token)?;
+    unsafe {
+        let mut cch_name = 0u32;
+        let mut cch_domain = 0u32;
+        let mut sid_type = 0u32;
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid.as_ptr() as PSID,
+            std::ptr::null_mut(),
+            &mut cch_name,
+            std::ptr::null_mut(),
+            &mut cch_domain,
+            &mut sid_type,
+        );
+        if cch_name == 0 {
+            return None;
+        }
+        let mut name = vec![0u16; cch_name as usize];
+        let mut domain = vec![0u16; cch_domain.max(1) as usize];
+        if LookupAccountSidW(
+            std::ptr::null(),
+            sid.as_ptr() as PSID,
+            name.as_mut_ptr(),
+            &mut cch_name,
+            domain.as_mut_ptr(),
+            &mut cch_domain,
+            &mut sid_type,
+        ) == 0
+        {
+            return None;
+        }
+        Some(AccountName {
+            name: String::from_utf16_lossy(&name[..cch_name as usize]),
+            domain: String::from_utf16_lossy(&domain[..cch_domain as usize]),
+        })
+    }
+}
+
+pub fn token_is_elevated(token: HANDLE) -> bool {
+    unsafe {
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut len = 0u32;
+        if GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            &mut elev as *mut TOKEN_ELEVATION as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) == 0
+        {
+            return false;
+        }
+        elev.TokenIsElevated != 0
+    }
+}
+
+/// The logon SID (SE_GROUP_LOGON_ID group, "S-1-5-5-X-...") of the token.
+pub fn token_logon_sid_string(token: HANDLE) -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        GetTokenInformation(token, TOKEN_GROUPS_CLASS, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0usize; (len as usize + 7) / 8];
+        if GetTokenInformation(
+            token,
+            TOKEN_GROUPS_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            len,
+            &mut len,
+        ) == 0
+        {
+            return None;
+        }
+        let base = buf.as_ptr() as *const u8;
+        let count = *(base as *const u32) as usize;
+        // TOKEN_GROUPS { DWORD GroupCount; SID_AND_ATTRIBUTES Groups[]; } — Groups is
+        // pointer-aligned, so it starts at offset 8 on x64.
+        debug_assert_eq!(std::mem::size_of::<usize>(), 8);
+        let groups = base.add(8) as *const SID_AND_ATTRIBUTES;
+        for i in 0..count {
+            let g = *groups.add(i);
+            if (g.Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID {
+                if let Some(s) = sid_to_string(g.Sid) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Record directory (no fixed location), target validation
+// ---------------------------------------------------------------------------
+//
+// There is deliberately NO hard-coded install directory. Whatever directory the running
+// executable sits in is treated as the record directory; it only has to be admin-only
+// writable (verified below). A standard user cannot swap the directory for its own copy
+// because a replacement they create would be owned by them, which fails that check.
+
+/// Directory of the current record = directory of the running executable.
+pub fn record_dir() -> PathBuf {
+    exe_dir()
+}
+
+/// `启动目标` directory of the current record.
+pub fn record_target_dir() -> PathBuf {
+    exe_dir().join("启动目标")
+}
+
+/// Startup gate + record config loader. Returns the record configuration (`record.ini`)
+/// that the runtime executables use for the admin account / task names.
+///
+/// Rules:
+///   * the executable's own directory must be admin-only writable (owner trusted, no
+///     write-like ACE for anyone else) — otherwise it refuses to run;
+///   * `record.ini` must exist in that directory, be admin-only writable itself, and be
+///     complete. There is no fallback for a missing config.
+pub fn ensure_record_dir() -> Result<crate::record::RecordConfig, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot resolve current exe: {}", e))?;
+    let exe_c = std::fs::canonicalize(&exe)
+        .map_err(|e| format!("cannot canonicalize '{}': {}", exe.display(), e))?;
+    let parent = exe_c
+        .parent()
+        .ok_or_else(|| "current exe has no parent directory".to_string())?
+        .to_path_buf();
+
+    // Defence in depth: if the directory itself were writable by a standard user, replacing
+    // these executables / record.ini would be an immediate escalation.
+    verify_admin_only_dir(&parent)
+        .map_err(|e| format!("refusing to run: program directory is not admin-only writable: {}", e))?;
+
+    let rec_path = parent.join(crate::record::RECORD_FILE);
+    if !rec_path.is_file() {
+        return Err(format!(
+            "refusing to run: '{}' is missing in '{}' (run the manager to create the record)",
+            crate::record::RECORD_FILE,
+            parent.display()
+        ));
+    }
+    verify_admin_only_file(&rec_path).map_err(|e| {
+        format!("refusing to run: record config is not admin-only writable: {}", e)
+    })?;
+    crate::record::RecordConfig::load(&rec_path)
+}
+
+/// Strip the `\\?\` verbatim prefix added by canonicalize() for display / CreateProcess.
+pub fn display_path(p: &Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
+/// Lexical validation of a target parameter: it must be a plain relative path
+/// (no drive, root, '.', '..', ':' / alternate data stream, control characters, quotes).
+pub fn check_rel_lexical(rel: &str) -> Result<&str, String> {
+    let t = rel.trim();
+    if t.is_empty() {
+        return Err("target parameter is empty".to_string());
+    }
+    if t.contains(':') {
+        return Err(
+            "drive letters / ':' are not allowed — pass a path relative to 启动目标".to_string(),
+        );
+    }
+    if t.chars().any(|c| (c as u32) < 0x20 || c == '"') {
+        return Err("invalid character in target parameter".to_string());
+    }
+    for comp in Path::new(t).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(
+                "only a plain relative path is allowed (no leading slash, no '.' or '..')"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(t)
+}
+
+fn is_inside(base: &Path, child: &Path) -> bool {
+    let b: Vec<String> = base
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let c: Vec<String> = child
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    c.len() > b.len() && b.iter().zip(c.iter()).all(|(x, y)| x == y)
+}
+
+/// Validate `rel` (relative to this record's `启动目标`) and resolve it to a real, existing file
+/// that canonically stays inside that folder and is a `.exe` or `.lnk`.
+/// Returns (canonical path, trimmed relative path as supplied).
+pub fn resolve_target(rel: &str) -> Result<(PathBuf, String), String> {
+    let rel = check_rel_lexical(rel)?;
+    let tdir = record_target_dir();
+    let tdir_s = display_path(&tdir);
+    let base =
+        std::fs::canonicalize(&tdir).map_err(|e| format!("cannot access '{}': {}", tdir_s, e))?;
+    verify_admin_only_dir(&base).map_err(|e| {
+        format!(
+            "启动目标 directory rejected (must be admin-only writable): {}",
+            e
+        )
+    })?;
+    let candidate = base.join(rel);
+    let canon = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("'{}' not found under 启动目标: {}", rel, e))?;
+    if !is_inside(&base, &canon) {
+        return Err(format!(
+            "'{}' resolves outside '{}' (links/junctions are not allowed)",
+            rel, tdir_s
+        ));
+    }
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("cannot stat '{}': {}", rel, e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a file", rel));
+    }
+    let ext = canon
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "exe" && ext != "lnk" {
+        return Err(format!(
+            "only programs (.exe) or shortcuts (.lnk) are allowed (got '.{}')",
+            ext
+        ));
+    }
+    Ok((canon, rel.to_string()))
+}
+
+/// Relative paths of all `.exe` / `.lnk` files under 启动目标 (for the trigger's usage text).
+pub fn list_targets() -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                walk(base, &p, depth + 1, out);
+            } else if ft.is_file() {
+                let ext = p
+                    .extension()
+                    .map(|x| x.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if (ext == "exe" || ext == "lnk") && is_inside(base, &p) {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        out.push(rel.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    let base = record_target_dir();
+    let mut out = Vec::new();
+    walk(&base, &base, 0, &mut out);
+    out.sort();
+    out
+}
+
+/// Ask Task Scheduler to start a task right now: runs `schtasks.exe /run /tn <task>`.
+/// SessionLauncher uses it as SYSTEM for the helper task; SessionTrigger uses it as the
+/// standard user for the record's game task (allowed once the task ACL grants run permission).
+pub fn run_scheduled_task(task_name: &str) -> Result<(), String> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let schtasks = format!("{}\\System32\\schtasks.exe", system_root);
+    let mut app_w = to_wide(&schtasks);
+
+    let argv: Vec<Vec<u16>> = vec![
+        schtasks.encode_utf16().collect(),
+        "/run".encode_utf16().collect(),
+        "/tn".encode_utf16().collect(),
+        task_name.encode_utf16().collect(),
+    ];
+    let mut cmdline = join_args(&argv);
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_mut_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("cannot start schtasks.exe: {}", last_error_string()));
+    }
+
+    let wait = unsafe { WaitForSingleObject(pi.hProcess, 15_000) };
+    let mut code = 0u32;
+    let got = unsafe { GetExitCodeProcess(pi.hProcess, &mut code) };
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if wait != WAIT_OBJECT_0 || got == 0 {
+        return Err(format!(
+            "schtasks /run did not finish (wait={}, exit_code={})",
+            wait, code
+        ));
+    }
+    if code != 0 {
+        return Err(format!(
+            "schtasks /run /tn \"{}\" failed: exit code {} (0x{:08X})",
+            task_name, code, code
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Launch target preparation + trust checks
+// ---------------------------------------------------------------------------
+
+/// Fully validated program to start (built before any token work happens).
+pub struct LaunchSpec {
+    /// Program path (display form) passed as lpApplicationName.
+    pub exe: String,
+    /// NUL-terminated command line: quoted exe + raw arguments from the shortcut (if any).
+    pub cmdline: Vec<u16>,
+    /// Working directory (None = inherit).
+    pub workdir: Option<String>,
+}
+
+fn is_local_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+/// Expand `%VAR%` using the CURRENT process environment. SessionTrigger runs as the standard
+/// user PR, so PR's system + user variables are used. SessionLauncher never calls this.
+pub fn expand_env_current(s: &str) -> Result<String, String> {
+    if !s.contains('%') {
+        return Ok(s.to_string());
+    }
+    let src = to_wide(s);
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize > buf.len() {
+        return Err(format!(
+            "ExpandEnvironmentStringsW('{}') failed: {}",
+            s,
+            last_error_string()
+        ));
+    }
+    Ok(from_wide_slice(&buf))
+}
+
+fn eq_path_str(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Match an expanded path against a shortcut template that may contain `%VAR%` placeholders.
+/// Each `%VAR%` is a wildcard; literal parts must appear in order (anchored at both ends
+/// when the template does not start/end with a variable); comparison is case-insensitive.
+pub fn template_matches(raw: &str, expanded: &str) -> bool {
+    enum Piece {
+        Lit(String),
+        Wild,
+    }
+    let raw_l = raw.to_lowercase();
+    let s = expanded.to_lowercase();
+    let bytes = raw_l.as_bytes();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    let mut wildcards = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel) = raw_l[i + 1..].find('%') {
+                let end = i + 1 + rel;
+                if end > i + 1 {
+                    pieces.push(Piece::Lit(raw_l[lit_start..i].to_string()));
+                    pieces.push(Piece::Wild);
+                    wildcards += 1;
+                    i = end + 1;
+                    lit_start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if wildcards == 0 {
+        return raw_l == s;
+    }
+    pieces.push(Piece::Lit(raw_l[lit_start..].to_string()));
+
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    for p in &pieces {
+        if let Piece::Lit(l) = p {
+            if !l.is_empty() {
+                if idx == 0 {
+                    if !s[pos..].starts_with(l.as_str()) {
+                        return false;
+                    }
+                    pos += l.len();
+                } else if let Some(k) = s[pos..].find(l.as_str()) {
+                    pos += k + l.len();
+                } else {
+                    return false;
+                }
+            }
+        }
+        idx += 1;
+    }
+    if !raw_l.ends_with('%') && pos != s.len() {
+        return false;
+    }
+    true
+}
+
+/// Trigger-side preparation: resolve `target` (`.exe` or `.lnk` under 启动目标), expand
+/// environment variables inside the shortcut with the CURRENT user's environment (PR),
+/// and run the ACL trust checks. Returns what SessionTrigger hands to the task:
+/// Arg0 = relative target, Arg1 = expanded program path, Arg2 = expanded working directory
+/// (empty when the shortcut has none).
+pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
+    let ext = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if ext == "exe" {
+        verify_admin_only_file(target)
+            .map_err(|e| format!("program rejected (must be admin-only writable): {}", e))?;
+        let exe_s = display_path(target);
+        let exe_wide: Vec<u16> = exe_s.encode_utf16().collect();
+        let cmdline = join_args(&[exe_wide]);
+        log(&format!(
+            "Program in 启动目标 passed admin-only check: {}",
+            exe_s
+        ));
+        return Ok(LaunchSpec {
+            exe: exe_s,
+            cmdline,
+            workdir: None,
+        });
+    }
+
+    // ---- .lnk ---------------------------------------------------------------
+    verify_admin_only_file(target)
+        .map_err(|e| format!("shortcut rejected (启动目标 must be admin-only writable): {}", e))?;
+    let lnk_s = display_path(target);
+    let sc = crate::com::resolve_shortcut(&lnk_s)
+        .map_err(|e| format!("cannot resolve shortcut '{}': {}", lnk_s, e))?;
+
+    let tgt_raw = sc.target.trim().to_string();
+    if tgt_raw.is_empty() {
+        return Err(format!(
+            "shortcut '{}' has no file-system target (only real .exe programs are allowed)",
+            lnk_s
+        ));
+    }
+    // Expand environment variables as the current user (PR), then validate the real path.
+    let tgt = expand_env_current(&tgt_raw)?;
+    if tgt.contains('%') {
+        return Err(format!(
+            "environment variable in shortcut target '{}' cannot be expanded (result '{}')",
+            tgt_raw, tgt
+        ));
+    }
+    if !is_local_absolute(&tgt) {
+        return Err(format!(
+            "shortcut '{}' target '{}' is not a local absolute path (network/shell targets are not allowed)",
+            lnk_s, tgt
+        ));
+    }
+    let tp = PathBuf::from(&tgt);
+    let ext_t = tp
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext_t != "exe" {
+        return Err(format!(
+            "shortcut '{}' target '{}' is not an .exe program",
+            lnk_s, tgt
+        ));
+    }
+    let exe_c = std::fs::canonicalize(&tp)
+        .map_err(|e| format!("shortcut target '{}' not accessible: {}", tgt, e))?;
+    let exe_s = display_path(&exe_c);
+    if !is_local_absolute(&exe_s) {
+        return Err(format!(
+            "shortcut '{}' target '{}' is not a local path",
+            lnk_s, exe_s
+        ));
+    }
+    verify_admin_only_file(&exe_c).map_err(|e| {
+        format!(
+            "shortcut '{}' target rejected — its program directory must be writable only by Administrators/SYSTEM/TrustedInstaller: {}",
+            lnk_s, e
+        )
+    })?;
+
+    // Working directory (explicit only): default (None) means "program directory".
+    let wd_raw = sc.workdir.trim().to_string();
+    let workdir = if wd_raw.is_empty() {
+        None
+    } else {
+        let wd_lnk = expand_env_current(&wd_raw)?;
+        if wd_lnk.contains('%') {
+            return Err(format!(
+                "environment variable in shortcut working directory '{}' cannot be expanded (result '{}')",
+                wd_raw, wd_lnk
+            ));
+        }
+        if !is_local_absolute(&wd_lnk) {
+            return Err(format!(
+                "shortcut '{}' working directory '{}' is not a local absolute path",
+                lnk_s, wd_lnk
+            ));
+        }
+        let wc = std::fs::canonicalize(PathBuf::from(&wd_lnk)).map_err(|e| {
+            format!(
+                "shortcut '{}' working directory '{}' not accessible: {}",
+                lnk_s, wd_lnk, e
+            )
+        })?;
+        if !wc.is_dir() {
+            return Err(format!(
+                "shortcut '{}' working directory '{}' is not a directory",
+                lnk_s, wd_lnk
+            ));
+        }
+        verify_admin_only_dir(&wc).map_err(|e| {
+            format!(
+                "shortcut '{}' working directory rejected (must be admin-only writable): {}",
+                lnk_s, e
+            )
+        })?;
+        Some(display_path(&wc))
+    };
+
+    // Command line: "exe" + raw arguments authored in the shortcut.
+    let mut cmdline: Vec<u16> = Vec::new();
+    let exe_wide: Vec<u16> = exe_s.encode_utf16().collect();
+    quote_into(&exe_wide, &mut cmdline);
+    let args = sc.args.trim();
+    if !args.is_empty() {
+        cmdline.push(b' ' as u16);
+        cmdline.extend(args.encode_utf16());
+    }
+    cmdline.push(0);
+
+    log(&format!(
+        "Shortcut '{}' resolved to program '{}' (args: {}, workdir: {})",
+        lnk_s,
+        exe_s,
+        if args.is_empty() { "none" } else { args },
+        workdir.as_deref().unwrap_or("(program directory)")
+    ));
+    Ok(LaunchSpec {
+        exe: exe_s,
+        cmdline,
+        workdir,
+    })
+}
+
+/// Launcher-side validation of what SessionTrigger passed through `$(Arg0)`:
+///   target  : the `.exe` / `.lnk` inside 启动目标 (Arg0's relative part)
+///   exe_abs : program path, ALREADY expanded by SessionTrigger
+///   wd_abs  : working directory, ALREADY expanded by SessionTrigger (empty = none)
+///
+/// SessionLauncher never expands environment variables: any `%` in exe_abs / wd_abs is
+/// rejected outright. The paths are ACL-checked again here and must correspond to the
+/// admin-authored target/shortcut (exact match, or template match against `%VAR%`).
+pub fn build_launch_from_request(
+    target: &Path,
+    exe_abs: &str,
+    wd_abs: &str,
+) -> Result<LaunchSpec, String> {
+    let exe_abs = exe_abs.trim();
+    let wd_abs = wd_abs.trim();
+    if exe_abs.is_empty() {
+        return Err("missing expanded program path in request (Arg1 part is empty)".to_string());
+    }
+    if exe_abs.contains('%') {
+        return Err(format!(
+            "environment variable is not allowed here — the program path must already be expanded by SessionTrigger: '{}'",
+            exe_abs
+        ));
+    }
+    if wd_abs.contains('%') {
+        return Err(format!(
+            "environment variable is not allowed here — the working directory must already be expanded by SessionTrigger: '{}'",
+            wd_abs
+        ));
+    }
+    if !is_local_absolute(exe_abs) {
+        return Err(format!(
+            "program path '{}' is not a local absolute path",
+            exe_abs
+        ));
+    }
+
+    let ext = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if ext == "exe" {
+        verify_admin_only_file(target)
+            .map_err(|e| format!("program rejected (must be admin-only writable): {}", e))?;
+        let tc = std::fs::canonicalize(target)
+            .map_err(|e| format!("target '{}' not accessible: {}", display_path(target), e))?;
+        let tc_s = display_path(&tc);
+        let ec = std::fs::canonicalize(PathBuf::from(exe_abs))
+            .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
+        let ec_s = display_path(&ec);
+        if !eq_path_str(&tc_s, &ec_s) {
+            return Err(format!(
+                "program path argument '{}' does not match the .exe target '{}'",
+                exe_abs, tc_s
+            ));
+        }
+        if !wd_abs.is_empty() {
+            return Err("unexpected working directory argument for a plain .exe target".to_string());
+        }
+        let exe_wide: Vec<u16> = tc_s.encode_utf16().collect();
+        let cmdline = join_args(&[exe_wide]);
+        log(&format!(
+            "Program in 启动目标 passed admin-only check: {}",
+            tc_s
+        ));
+        return Ok(LaunchSpec {
+            exe: tc_s,
+            cmdline,
+            workdir: None,
+        });
+    }
+
+    // ---- .lnk ---------------------------------------------------------------
+    verify_admin_only_file(target)
+        .map_err(|e| format!("shortcut rejected (启动目标 must be admin-only writable): {}", e))?;
+    let lnk_s = display_path(target);
+    let sc = crate::com::resolve_shortcut(&lnk_s)
+        .map_err(|e| format!("cannot resolve shortcut '{}': {}", lnk_s, e))?;
+
+    let raw_t = sc.target.trim().to_string();
+    if raw_t.is_empty() {
+        return Err(format!(
+            "shortcut '{}' has no file-system target (only real .exe programs are allowed)",
+            lnk_s
+        ));
+    }
+
+    // Validate the supplied expanded program path: .exe, exists, ACL trusted.
+    let ep = PathBuf::from(exe_abs);
+    let ext_e = ep
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext_e != "exe" {
+        return Err(format!(
+            "program path '{}' is not an .exe program",
+            exe_abs
+        ));
+    }
+    let ec = std::fs::canonicalize(&ep)
+        .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
+    let ec_s = display_path(&ec);
+    if !is_local_absolute(&ec_s) {
+        return Err(format!("program path '{}' is not a local path", ec_s));
+    }
+    verify_admin_only_file(&ec).map_err(|e| {
+        format!(
+            "program rejected — it must be writable only by Administrators/SYSTEM/TrustedInstaller: {}",
+            e
+        )
+    })?;
+
+    // Bind the expanded program path to the admin-authored shortcut.
+    if raw_t.contains('%') {
+        if !template_matches(&raw_t, &ec_s) {
+            return Err(format!(
+                "expanded program path '{}' does not match shortcut target template '{}'",
+                ec_s, raw_t
+            ));
+        }
+    } else {
+        if !is_local_absolute(&raw_t) {
+            return Err(format!(
+                "shortcut '{}' target '{}' is not a local absolute path",
+                lnk_s, raw_t
+            ));
+        }
+        let rt = PathBuf::from(&raw_t);
+        let ext_r = rt
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext_r != "exe" {
+            return Err(format!(
+                "shortcut '{}' target '{}' is not an .exe program",
+                lnk_s, raw_t
+            ));
+        }
+        let rc = std::fs::canonicalize(&rt)
+            .map_err(|e| format!("shortcut target '{}' not accessible: {}", raw_t, e))?;
+        let rc_s = display_path(&rc);
+        if !eq_path_str(&rc_s, &ec_s) {
+            return Err(format!(
+                "program path argument '{}' does not match shortcut target '{}'",
+                exe_abs, rc_s
+            ));
+        }
+    }
+
+    // Bind the working directory to the shortcut's own setting.
+    let raw_w = sc.workdir.trim().to_string();
+    let workdir = if raw_w.is_empty() {
+        if !wd_abs.is_empty() {
+            return Err("unexpected working directory argument (shortcut has none)".to_string());
+        }
+        None
+    } else {
+        if wd_abs.is_empty() {
+            return Err(format!(
+                "missing expanded working directory argument for shortcut working directory '{}'",
+                raw_w
+            ));
+        }
+        if !is_local_absolute(wd_abs) {
+            return Err(format!(
+                "working directory '{}' is not a local absolute path",
+                wd_abs
+            ));
+        }
+        let wc = std::fs::canonicalize(PathBuf::from(wd_abs))
+            .map_err(|e| format!("working directory '{}' not accessible: {}", wd_abs, e))?;
+        if !wc.is_dir() {
+            return Err(format!(
+                "working directory '{}' is not a directory",
+                wd_abs
+            ));
+        }
+        let wc_s = display_path(&wc);
+        if raw_w.contains('%') {
+            if !template_matches(&raw_w, &wc_s) {
+                return Err(format!(
+                    "expanded working directory '{}' does not match shortcut template '{}'",
+                    wc_s, raw_w
+                ));
+            }
+        } else {
+            if !is_local_absolute(&raw_w) {
+                return Err(format!(
+                    "shortcut '{}' working directory '{}' is not a local absolute path",
+                    lnk_s, raw_w
+                ));
+            }
+            let rw = std::fs::canonicalize(PathBuf::from(&raw_w)).map_err(|e| {
+                format!(
+                    "shortcut '{}' working directory '{}' not accessible: {}",
+                    lnk_s, raw_w, e
+                )
+            })?;
+            if !rw.is_dir() {
+                return Err(format!(
+                    "shortcut '{}' working directory '{}' is not a directory",
+                    lnk_s, raw_w
+                ));
+            }
+            let rw_s = display_path(&rw);
+            if !eq_path_str(&rw_s, &wc_s) {
+                return Err(format!(
+                    "working directory argument '{}' does not match shortcut working directory '{}'",
+                    wd_abs, rw_s
+                ));
+            }
+        }
+        verify_admin_only_dir(&wc).map_err(|e| {
+            format!(
+                "working directory rejected (must be admin-only writable): {}",
+                e
+            )
+        })?;
+        Some(wc_s)
+    };
+
+    // Command line: "exe" + raw arguments authored in the shortcut.
+    let mut cmdline: Vec<u16> = Vec::new();
+    let exe_wide: Vec<u16> = ec_s.encode_utf16().collect();
+    quote_into(&exe_wide, &mut cmdline);
+    let args = sc.args.trim();
+    if !args.is_empty() {
+        cmdline.push(b' ' as u16);
+        cmdline.extend(args.encode_utf16());
+    }
+    cmdline.push(0);
+
+    log(&format!(
+        "Shortcut '{}' resolved to program '{}' (args: {}, workdir: {})",
+        lnk_s,
+        ec_s,
+        if args.is_empty() { "none" } else { args },
+        workdir.as_deref().unwrap_or("(program directory)")
+    ));
+    Ok(LaunchSpec {
+        exe: ec_s,
+        cmdline,
+        workdir,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_rules() {
+        assert!(check_rel_lexical(r"原神.lnk").is_ok());
+        assert!(check_rel_lexical(r"工具\notepad.exe").is_ok());
+        assert!(check_rel_lexical(r"sub/dir/a.lnk").is_ok());
+        assert!(check_rel_lexical(r"..\evil.exe").is_err());
+        assert!(check_rel_lexical(r"sub\..\..\evil.exe").is_err());
+        assert!(check_rel_lexical(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(check_rel_lexical(r"\abs\evil.lnk").is_err());
+        assert!(check_rel_lexical(r"/abs/evil.lnk").is_err());
+        assert!(check_rel_lexical(r"\\server\share\x.exe").is_err());
+        assert!(check_rel_lexical(r"C:relative.exe").is_err());
+        assert!(check_rel_lexical(r"a.exe:stream").is_err());
+        assert!(check_rel_lexical(r".\x.exe").is_err());
+        assert!(check_rel_lexical("  ").is_err());
+        assert!(check_rel_lexical("a\"b.exe").is_err());
+        assert!(check_rel_lexical("a\nb.exe").is_err());
+    }
+
+    #[test]
+    fn template_matching() {
+        // no variables -> exact match
+        assert!(template_matches(r"D:\Games\A\app.exe", r"d:\games\a\app.exe"));
+        assert!(!template_matches(r"D:\Games\A\app.exe", r"D:\Games\B\app.exe"));
+        // variable at the start
+        assert!(template_matches(
+            r"%SystemRoot%\System32\cmd.exe",
+            r"C:\WINDOWS\System32\cmd.exe"
+        ));
+        assert!(!template_matches(
+            r"%SystemRoot%\System32\cmd.exe",
+            r"C:\WINDOWS\System32\cmd.exe.bak"
+        ));
+        assert!(!template_matches(
+            r"%SystemRoot%\System32\cmd.exe",
+            r"C:\WINDOWS\System64\cmd.exe"
+        ));
+        // variable in the middle
+        assert!(template_matches(
+            r"D:\Apps\%APPHOME%\bin\app.exe",
+            r"D:\Apps\My App\bin\app.exe"
+        ));
+        assert!(!template_matches(
+            r"D:\Apps\%APPHOME%\bin\app.exe",
+            r"E:\Apps\My App\bin\app.exe"
+        ));
+        // variable at the end
+        assert!(template_matches(r"%APPHOME%\LauncherCore.exe", r"D:\Tools\LauncherCore.exe"));
+        assert!(!template_matches(r"%APPHOME%\LauncherCore.exe", r"D:\Tools\Other.exe"));
+        // two variables
+        assert!(template_matches(
+            r"%SystemDrive%\%DIRNAME%\tool.exe",
+            r"C:\SomeDir\tool.exe"
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trusted-path verification (ACL based)
+// ---------------------------------------------------------------------------
+//
+// Threat: 启动目标 is admin-only, but a .lnk may point to a program living in a
+// directory the standard user can write (e.g. D:/... inherits Authenticated Users:(M)).
+// An attacker running as PR could replace that program and trigger an elevated launch.
+// Rule: the program file AND its direct parent directory must be owned by
+// SYSTEM / Administrators / TrustedInstaller and grant no write-like rights to anyone else.
+
+const TRUSTED_SIDS: &[&str] = &[
+    "S-1-5-18",                                                        // NT AUTHORITY\SYSTEM
+    "S-1-5-32-544",                                                    // BUILTIN\Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // TrustedInstaller
+];
+
+/// Write / delete / take-ownership / generic rights that allow replacing or hijacking an object.
+const DANGEROUS_WRITE_MASK: u32 = 0x0000_0002   // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0000_0004                               // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0000_0010                               // FILE_WRITE_EA
+    | 0x0000_0040                               // FILE_DELETE_CHILD
+    | 0x0000_0100                               // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000                               // DELETE
+    | 0x0004_0000                               // WRITE_DAC
+    | 0x0008_0000                               // WRITE_OWNER
+    | 0x0200_0000                               // MAXIMUM_ALLOWED
+    | 0x1000_0000                               // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+fn sid_trusted(sid: &str) -> bool {
+    TRUSTED_SIDS.iter().any(|t| t.eq_ignore_ascii_case(sid))
+}
+
+fn sid_ptr_account_name(psid: PSID) -> String {
+    unsafe {
+        let mut cch_name = 0u32;
+        let mut cch_domain = 0u32;
+        let mut sid_type = 0u32;
+        LookupAccountSidW(
+            std::ptr::null(),
+            psid,
+            std::ptr::null_mut(),
+            &mut cch_name,
+            std::ptr::null_mut(),
+            &mut cch_domain,
+            &mut sid_type,
+        );
+        if cch_name == 0 {
+            return String::new();
+        }
+        let mut name = vec![0u16; cch_name as usize];
+        let mut domain = vec![0u16; cch_domain.max(1) as usize];
+        if LookupAccountSidW(
+            std::ptr::null(),
+            psid,
+            name.as_mut_ptr(),
+            &mut cch_name,
+            domain.as_mut_ptr(),
+            &mut cch_domain,
+            &mut sid_type,
+        ) == 0
+        {
+            return String::new();
+        }
+        let n = String::from_utf16_lossy(&name[..cch_name as usize]);
+        let d = String::from_utf16_lossy(&domain[..cch_domain as usize]);
+        if d.is_empty() {
+            n
+        } else {
+            format!("{}\\{}", d, n)
+        }
+    }
+}
+
+/// Check one file/directory object: trusted owner, present DACL, and no allow-ACE that
+/// grants write-like rights to an untrusted principal (Everyone / Users / AU / specific users...).
+fn check_object_admin_only(path: &Path, what: &str) -> Result<(), String> {
+    let shown = display_path(path);
+    unsafe {
+        let w = to_wide(&shown);
+        let h = CreateFileW(
+            w.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "cannot open {} '{}' for security check: {}",
+                what,
+                shown,
+                last_error_string()
+            ));
+        }
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: PACL = std::ptr::null_mut();
+        let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut psd,
+        );
+        CloseHandle(h);
+        if rc != 0 || psd.is_null() {
+            return Err(format!(
+                "GetSecurityInfo({} '{}') failed: {}",
+                what,
+                shown,
+                win32_error_string(rc)
+            ));
+        }
+        let result = (|| -> Result<(), String> {
+            let owner_sid = sid_to_string(owner as *const c_void).unwrap_or_default();
+            if !sid_trusted(&owner_sid) {
+                return Err(format!(
+                    "{} '{}' is owned by untrusted principal {} ({})",
+                    what,
+                    shown,
+                    sid_ptr_account_name(owner),
+                    owner_sid
+                ));
+            }
+            if dacl.is_null() {
+                return Err(format!(
+                    "{} '{}' has a NULL DACL (everyone has full access)",
+                    what, shown
+                ));
+            }
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                dacl,
+                &mut info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            ) == 0
+            {
+                return Err(format!(
+                    "GetAclInformation({} '{}') failed: {}",
+                    what,
+                    shown,
+                    last_error_string()
+                ));
+            }
+            for i in 0..info.AceCount {
+                let mut pace: *mut c_void = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut pace) == 0 || pace.is_null() {
+                    continue;
+                }
+                let hdr = *(pace as *const ACE_HEADER);
+                if hdr.AceFlags & INHERIT_ONLY_ACE != 0 {
+                    continue; // does not apply to this object itself
+                }
+                if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE
+                    && hdr.AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                {
+                    continue;
+                }
+                // ACCESS_ALLOWED_ACE { ACE_HEADER(4) Mask(4) SidStart }
+                let mask = *((pace as *const u8).add(4) as *const u32);
+                if mask & DANGEROUS_WRITE_MASK == 0 {
+                    continue;
+                }
+                let sid_ptr = (pace as *const u8).add(8) as PSID;
+                let sid = sid_to_string(sid_ptr as *const c_void).unwrap_or_default();
+                if !sid_trusted(&sid) {
+                    return Err(format!(
+                        "{} '{}' grants write-like rights (0x{:08X}) to untrusted principal {} ({})",
+                        what,
+                        shown,
+                        mask,
+                        sid_ptr_account_name(sid_ptr),
+                        sid
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        LocalFree(psd as *mut c_void);
+        result
+    }
+}
+
+/// `file` itself and its direct parent directory must be writable only by trusted principals.
+pub fn verify_admin_only_file(file: &Path) -> Result<(), String> {
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("'{}' has no parent directory", display_path(file)))?;
+    check_object_admin_only(file, "file")?;
+    check_object_admin_only(parent, "directory")?;
+    Ok(())
+}
+
+/// `dir` must be writable only by trusted principals.
+pub fn verify_admin_only_dir(dir: &Path) -> Result<(), String> {
+    check_object_admin_only(dir, "directory")
+}
+
+/// Final check immediately before `CreateProcessAsUser`: the validated paths must still
+/// resolve to themselves (no junction/rename swap of a writable ancestor directory) and still
+/// be admin-only writable. Shrinks the check-to-launch window to microseconds.
+pub fn revalidate_spec(spec: &LaunchSpec) -> Result<(), String> {
+    let ep = PathBuf::from(&spec.exe);
+    let ec = std::fs::canonicalize(&ep)
+        .map_err(|e| format!("program path '{}' inaccessible: {}", spec.exe, e))?;
+    let ec_s = display_path(&ec);
+    if !eq_path_str(&ec_s, &spec.exe) {
+        return Err(format!(
+            "program path '{}' now resolves to '{}' (path changed before launch)",
+            spec.exe, ec_s
+        ));
+    }
+    verify_admin_only_file(&ec).map_err(|e| format!("program no longer trusted: {}", e))?;
+    if let Some(wd) = &spec.workdir {
+        let wc = std::fs::canonicalize(PathBuf::from(wd))
+            .map_err(|e| format!("working directory '{}' inaccessible: {}", wd, e))?;
+        let wc_s = display_path(&wc);
+        if !eq_path_str(&wc_s, wd) {
+            return Err(format!(
+                "working directory '{}' now resolves to '{}' (path changed before launch)",
+                wd, wc_s
+            ));
+        }
+        if !wc.is_dir() {
+            return Err(format!("working directory '{}' is not a directory", wd));
+        }
+        verify_admin_only_dir(&wc).map_err(|e| format!("working directory no longer trusted: {}", e))?;
+    }
+    Ok(())
+}

@@ -1,0 +1,15 @@
+[package]
+name = "elevator-manager"
+version = "0.1.0"
+edition = "2021"
+description = "Manager GUI for SessionLauncher records (accounts, scheduled tasks, targets, ACLs)"
+
+[[bin]]
+name = "ElevatorManager"
+path = "src/main.rs"
+
+[dependencies]
+session-launcher = { path = ".." }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

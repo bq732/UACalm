@@ -1,0 +1,31 @@
+[package]
+name = "session-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Run an elevated program as another admin user inside the active standard-user session (Windows), Rust reimplementation of Kidades/SessionLauncher"
+
+[workspace]
+members = ["manager", "."]
+
+[lib]
+name = "session_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SessionLauncher"
+path = "src/bin/session_launcher.rs"
+
+[[bin]]
+name = "LauncherHelper"
+path = "src/bin/launcher_helper.rs"
+
+[[bin]]
+name = "SessionTrigger"
+path = "src/bin/session_trigger.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

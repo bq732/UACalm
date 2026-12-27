@@ -1,0 +1,378 @@
+//! Minimal hand-written Win32 FFI bindings (no external crates).
+//! Only the APIs needed by SessionLauncher / LauncherHelper are declared.
+#![allow(non_snake_case, non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
+
+use std::ffi::c_void;
+
+pub type HANDLE = *mut c_void;
+pub type BOOL = i32;
+pub type DWORD = u32;
+pub type LPCWSTR = *const u16;
+pub type LPWSTR = *mut u16;
+pub type PSID = *mut c_void;
+pub type PACL = *mut c_void;
+pub type PSECURITY_DESCRIPTOR = *mut c_void;
+
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+// --- process access -------------------------------------------------------
+pub const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+
+// --- token rights ---------------------------------------------------------
+pub const TOKEN_DUPLICATE: DWORD = 0x0002;
+pub const TOKEN_IMPERSONATE: DWORD = 0x0004;
+pub const TOKEN_QUERY: DWORD = 0x0008;
+pub const TOKEN_ALL_ACCESS: DWORD = 0x000F_01FF;
+pub const MAXIMUM_ALLOWED: DWORD = 0x0200_0000;
+
+// --- TOKEN_INFORMATION_CLASS ---------------------------------------------
+pub const TOKEN_USER_CLASS: u32 = 1;
+pub const TOKEN_GROUPS_CLASS: u32 = 2;
+pub const TOKEN_SESSION_ID_CLASS: u32 = 12;
+pub const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+// --- token type / impersonation level ------------------------------------
+pub const TOKEN_PRIMARY: u32 = 1;
+pub const SECURITY_IMPERSONATION: u32 = 2;
+
+// --- group attributes -----------------------------------------------------
+pub const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
+
+// --- security descriptors -------------------------------------------------
+pub const SE_WINDOW_OBJECT: u32 = 7;
+pub const DACL_SECURITY_INFORMATION: DWORD = 0x0000_0004;
+pub const SDDL_REVISION_1: DWORD = 1;
+/// READ_CONTROL | WRITE_DAC — enough to read and rewrite the DACL of winsta0 / desktop.
+pub const WINSTA_ACCESS_PATCH: DWORD = 0x0004_0000 | 0x0002_0000;
+pub const DESKTOP_ACCESS_PATCH: DWORD = 0x0004_0000 | 0x0002_0000;
+/// WINSTA_ALL (0x37F) and DESKTOP_ALL (0x1FF) access masks used in the added ACEs.
+pub const WINSTA_ALL_MASK_SDDL: &str = "0x37F";
+pub const DESKTOP_ALL_MASK_SDDL: &str = "0x1FF";
+
+// --- process creation flags ----------------------------------------------
+pub const CREATE_NEW_CONSOLE: DWORD = 0x0000_0010;
+pub const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+pub const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+
+// --- toolhelp -------------------------------------------------------------
+pub const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+
+// --- WTS_INFO_CLASS -------------------------------------------------------
+pub const WTS_USER_NAME_CLASS: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SECURITY_ATTRIBUTES {
+    pub nLength: DWORD,
+    pub lpSecurityDescriptor: *mut c_void,
+    pub bInheritHandle: BOOL,
+}
+
+#[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: DWORD,
+    pub lpReserved: LPWSTR,
+    pub lpDesktop: LPWSTR,
+    pub lpTitle: LPWSTR,
+    pub dwX: DWORD,
+    pub dwY: DWORD,
+    pub dwXSize: DWORD,
+    pub dwYSize: DWORD,
+    pub dwXCountChars: DWORD,
+    pub dwYCountChars: DWORD,
+    pub dwFillAttribute: DWORD,
+    pub dwFlags: DWORD,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+#[repr(C)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: DWORD,
+    pub dwThreadId: DWORD,
+}
+
+#[repr(C)]
+pub struct PROFILEINFOW {
+    pub dwSize: DWORD,
+    pub dwFlags: DWORD,
+    pub lpUserName: LPWSTR,
+    pub lpProfilePath: LPWSTR,
+    pub lpDefaultPath: LPWSTR,
+    pub lpServerName: LPWSTR,
+    pub lpPolicyPath: LPWSTR,
+    pub hProfile: HANDLE,
+}
+
+#[repr(C)]
+pub struct PROCESSENTRY32W {
+    pub dwSize: DWORD,
+    pub cntUsage: DWORD,
+    pub th32ProcessID: DWORD,
+    pub th32DefaultHeapID: usize,
+    pub th32ModuleID: DWORD,
+    pub cntThreads: DWORD,
+    pub th32ParentProcessID: DWORD,
+    pub pcPriClassBase: i32,
+    pub dwFlags: DWORD,
+    pub szExeFile: [u16; 260],
+}
+
+#[repr(C)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SID_AND_ATTRIBUTES {
+    pub Sid: PSID,
+    pub Attributes: DWORD,
+}
+
+#[repr(C)]
+pub struct TOKEN_ELEVATION {
+    pub TokenIsElevated: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ACE_HEADER {
+    pub AceType: u8,
+    pub AceFlags: u8,
+    pub AceSize: u16,
+}
+
+#[repr(C)]
+pub struct ACL_SIZE_INFORMATION {
+    pub AceCount: DWORD,
+    pub AclBytesInUse: DWORD,
+    pub AclBytesFree: DWORD,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn GetCurrentProcessId() -> DWORD;
+    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: DWORD,
+        lpExeName: LPWSTR,
+        lpdwSize: *mut DWORD,
+    ) -> BOOL;
+    pub fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
+    pub fn WTSGetActiveConsoleSessionId() -> DWORD;
+    pub fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+    pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn LocalFree(hMem: *mut c_void) -> *mut c_void;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn Sleep(dwMilliseconds: DWORD);
+    pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn CreateProcessW(
+        lpApplicationName: LPCWSTR,
+        lpCommandLine: LPWSTR,
+        lpProcessAttributes: *mut SECURITY_ATTRIBUTES,
+        lpThreadAttributes: *mut SECURITY_ATTRIBUTES,
+        bInheritHandles: BOOL,
+        dwCreationFlags: DWORD,
+        lpEnvironment: *mut c_void,
+        lpCurrentDirectory: LPCWSTR,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+    pub fn ExpandEnvironmentStringsW(
+        lpSrc: LPCWSTR,
+        lpDst: LPWSTR,
+        nSize: DWORD,
+    ) -> DWORD;
+    pub fn CreateFileW(
+        lpFileName: LPCWSTR,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: HANDLE,
+    ) -> HANDLE;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn OpenProcessToken(
+        ProcessHandle: HANDLE,
+        DesiredAccess: DWORD,
+        TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn DuplicateTokenEx(
+        hExistingToken: HANDLE,
+        dwDesiredAccess: DWORD,
+        lpTokenAttributes: *mut SECURITY_ATTRIBUTES,
+        ImpersonationLevel: u32,
+        TokenType: u32,
+        phNewToken: *mut HANDLE,
+    ) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: u32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
+    pub fn SetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: u32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+    ) -> BOOL;
+    pub fn GetLengthSid(pSid: PSID) -> DWORD;
+    pub fn LookupAccountSidW(
+        lpSystemName: LPCWSTR,
+        lpSid: PSID,
+        lpName: LPWSTR,
+        cchName: *mut DWORD,
+        lpReferencedDomainName: LPWSTR,
+        cchReferencedDomainName: *mut DWORD,
+        peUse: *mut DWORD,
+    ) -> BOOL;
+    pub fn ConvertSidToStringSidW(Sid: PSID, StringSid: *mut LPWSTR) -> BOOL;
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: LPCWSTR,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *mut PSECURITY_DESCRIPTOR,
+        SecurityDescriptorSize: *mut DWORD,
+    ) -> BOOL;
+    pub fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        SecurityDescriptor: PSECURITY_DESCRIPTOR,
+        RequestedStringSDRevision: DWORD,
+        SecurityInformation: DWORD,
+        StringSecurityDescriptor: *mut LPWSTR,
+        StringSecurityDescriptorLen: *mut DWORD,
+    ) -> BOOL;
+    pub fn GetSecurityDescriptorDacl(
+        pSecurityDescriptor: PSECURITY_DESCRIPTOR,
+        lpbDaclPresent: *mut BOOL,
+        pDacl: *mut PACL,
+        lpbDaclDefaulted: *mut BOOL,
+    ) -> BOOL;
+    pub fn GetSecurityInfo(
+        handle: HANDLE,
+        ObjectType: u32,
+        SecurityInfo: DWORD,
+        ppsidOwner: *mut PSID,
+        ppsidGroup: *mut PSID,
+        ppDacl: *mut PACL,
+        ppSacl: *mut PACL,
+        ppSecurityDescriptor: *mut PSECURITY_DESCRIPTOR,
+    ) -> DWORD;
+    pub fn SetSecurityInfo(
+        handle: HANDLE,
+        ObjectType: u32,
+        SecurityInfo: DWORD,
+        psidOwner: PSID,
+        psidGroup: PSID,
+        pDacl: PACL,
+        pSacl: PACL,
+    ) -> DWORD;
+    pub fn ImpersonateLoggedOnUser(hToken: HANDLE) -> BOOL;
+    pub fn RevertToSelf() -> BOOL;
+    pub fn GetAclInformation(
+        pAcl: PACL,
+        pAclInformation: *mut c_void,
+        nAclInformationLength: DWORD,
+        dwAclInformationClass: u32,
+    ) -> BOOL;
+    pub fn GetAce(pAcl: PACL, dwAceIndex: DWORD, pAce: *mut *mut c_void) -> BOOL;
+    pub fn CreateProcessAsUserW(
+        hToken: HANDLE,
+        lpApplicationName: LPCWSTR,
+        lpCommandLine: LPWSTR,
+        lpProcessAttributes: *mut SECURITY_ATTRIBUTES,
+        lpThreadAttributes: *mut SECURITY_ATTRIBUTES,
+        bInheritHandles: BOOL,
+        dwCreationFlags: DWORD,
+        lpEnvironment: *mut c_void,
+        lpCurrentDirectory: LPCWSTR,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+}
+
+#[link(name = "userenv")]
+extern "system" {
+    pub fn CreateEnvironmentBlock(
+        lpEnvironment: *mut *mut c_void,
+        hToken: HANDLE,
+        bInherit: BOOL,
+    ) -> BOOL;
+    pub fn DestroyEnvironmentBlock(lpEnvironment: *mut c_void) -> BOOL;
+    pub fn LoadUserProfileW(hToken: HANDLE, lpProfileInfo: *mut PROFILEINFOW) -> BOOL;
+}
+
+// --- generic rights / file access ----------------------------------------
+pub const READ_CONTROL: DWORD = 0x0002_0000;
+pub const FILE_READ_ATTRIBUTES: DWORD = 0x0000_0080;
+pub const FILE_SHARE_ALL: DWORD = 0x0000_0007;
+pub const OPEN_EXISTING: DWORD = 0x0000_0003;
+pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+
+// --- security info --------------------------------------------------------
+pub const SE_FILE_OBJECT: u32 = 1;
+pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
+pub const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+pub const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+pub const INHERIT_ONLY_ACE: u8 = 0x08;
+
+// --- MessageBox -----------------------------------------------------------
+pub const MB_OK: u32 = 0x0000_0000;
+pub const MB_ICONERROR: u32 = 0x0000_0010;
+pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn MessageBoxW(hWnd: *mut c_void, lpText: LPCWSTR, lpCaption: LPCWSTR, uType: u32) -> i32;
+    pub fn OpenWindowStationW(
+        lpszWinSta: LPCWSTR,
+        fInherit: BOOL,
+        dwDesiredAccess: DWORD,
+    ) -> HANDLE;
+    pub fn CloseWindowStation(hWinSta: HANDLE) -> BOOL;
+    pub fn OpenDesktopW(
+        lpszDesktop: LPCWSTR,
+        dwFlags: DWORD,
+        fInherit: BOOL,
+        dwDesiredAccess: DWORD,
+    ) -> HANDLE;
+    pub fn CloseDesktop(hDesktop: HANDLE) -> BOOL;
+}
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    pub fn WTSQuerySessionInformationW(
+        hServer: HANDLE,
+        SessionId: DWORD,
+        WTSInfoClass: u32,
+        ppBuffer: *mut *mut u16,
+        pBytesReturned: *mut DWORD,
+    ) -> BOOL;
+    pub fn WTSFreeMemory(pMemory: *mut c_void);
+}

@@ -1,0 +1,5 @@
+# Rust build output
+/target/
+
+# Logs produced when running the tools from this directory
+*.log
