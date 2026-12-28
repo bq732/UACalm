@@ -568,7 +568,7 @@ impl App {
                 self.diag.changed();
             }
             if let Some(report) = report {
-                let fixed = format!("已自动收紧 {} 个文件的写入权限。", report.changed);
+                let fixed = format!("已自动收紧 {} 个文件/目录的权限或所有权。", report.changed);
                 if report.changed != 0 {
                     self.refresh_checks();
                 }

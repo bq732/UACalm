@@ -1,5 +1,6 @@
-//! Restrict existing write permissions only. Never follow shortcuts, change owners,
-//! grant access, or reset the ACL of an installation directory.
+//! Restrict existing write permissions and repair untrusted ownership for files inside
+//! the guarded installation tree. Never follow shortcuts, grant access, or reset the
+//! ACL of an installation directory.
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,6 +17,7 @@ use std::{
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 // FILE_WRITE_DATA, APPEND, WRITE_EA, DELETE_CHILD, WRITE_ATTRIBUTES,
 // DELETE, WRITE_DAC, WRITE_OWNER, MAXIMUM_ALLOWED, GENERIC_ALL and GENERIC_WRITE.
 const WRITE_MASK: u32 = 0x520d_0156;
@@ -48,7 +50,9 @@ fn trusted(sid: &str) -> bool {
 fn pin(path: &Path, dir: bool, edit: bool) -> Result<File, String> {
     let file = OpenOptions::new()
         .access_mode(
-            win::READ_CONTROL | win::FILE_READ_ATTRIBUTES | if edit { WRITE_DAC } else { 0 },
+            win::READ_CONTROL
+                | win::FILE_READ_ATTRIBUTES
+                | if edit { WRITE_DAC | WRITE_OWNER } else { 0 },
         )
         .custom_flags(OPEN_REPARSE_POINT | win::FILE_FLAG_BACKUP_SEMANTICS)
         // Keep the path stable. Require all data writers to close before a change.
@@ -100,7 +104,8 @@ fn restrict(file: &File) -> Result<(bool, bool), String> {
         if owner.is_null() || acl.is_null() {
             return Err("所有者或访问控制列表缺失，无法安全修复".into());
         }
-        let known_owner = trusted(&util::sid_to_string(owner).ok_or("无法读取所有者")?);
+        let owner_text = util::sid_to_string(owner).ok_or("无法读取所有者")?;
+        let known_owner = trusted(&owner_text);
         let mut info: win::ACL_SIZE_INFORMATION = std::mem::zeroed();
         if win::GetAclInformation(
             acl,
@@ -143,21 +148,97 @@ fn restrict(file: &File) -> Result<(bool, bool), String> {
                 changed = true;
             }
         }
-        if changed {
+        // Inside the guarded installation tree every ancestor directory was verified
+        // admin-only before scanning its children, so a file owned by a personal account
+        // came from a copy/move and is safe to re-own for Administrators (never trust it
+        // as-is). Files outside the tree are never touched here.
+        let owner_fixed = !known_owner;
+        if changed || owner_fixed {
+            let mut admin_sid = if owner_fixed {
+                Some(administrator_sid()?)
+            } else {
+                None
+            };
+            let flags = (if changed {
+                win::DACL_SECURITY_INFORMATION
+            } else {
+                0
+            }) | (if owner_fixed {
+                win::OWNER_SECURITY_INFORMATION
+            } else {
+                0
+            });
+            let owner_ptr = admin_sid
+                .as_mut()
+                .map_or(null_mut(), |v| v.as_mut_ptr() as win::PSID);
+            let dacl_ptr = if changed { acl } else { null_mut() };
             let rc = win::SetSecurityInfo(
                 h,
                 win::SE_FILE_OBJECT,
-                win::DACL_SECURITY_INFORMATION,
+                flags,
+                owner_ptr,
                 null_mut(),
-                null_mut(),
-                acl,
+                dacl_ptr,
                 null_mut(),
             );
             if rc != 0 {
-                return Err(util::win32_error_string(rc));
+                return Err(format!(
+                    "无法修复文件所有者或权限（{owner_text}）：{}",
+                    util::win32_error_string(rc)
+                ));
             }
         }
-        Ok((changed, known_owner))
+        Ok((changed || owner_fixed, true))
+    }
+}
+
+fn administrator_sid() -> Result<Vec<u32>, String> {
+    let bytes = crate::ffi::string_to_sid_bytes("S-1-5-32-544")?;
+    let mut words = vec![0u32; bytes.len().div_ceil(4)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    Ok(words)
+}
+
+fn enable_privilege(name: &str) -> Result<(), String> {
+    let wname = util::to_wide(name);
+    unsafe {
+        let mut token: win::HANDLE = null_mut();
+        if win::OpenProcessToken(
+            win::GetCurrentProcess(),
+            win::TOKEN_ADJUST_PRIVILEGES | win::TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(util::last_error_string());
+        }
+        let mut luid: win::LUID = std::mem::zeroed();
+        if win::LookupPrivilegeValueW(std::ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+            let e = util::last_error_string();
+            win::CloseHandle(token);
+            return Err(e);
+        }
+        let tp = win::TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [win::LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: win::SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = win::AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut());
+        let err = if ok == 0 {
+            Some(util::last_error_string())
+        } else if win::GetLastError() == win::ERROR_NOT_ALL_ASSIGNED {
+            Some("当前令牌没有该特权".to_string())
+        } else {
+            None
+        };
+        win::CloseHandle(token);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -173,21 +254,31 @@ fn check_file(p: &Path, report: &mut Report) -> Result<(), String> {
         return Ok(());
     }
     let file = pin(p, false, true)?;
-    let (changed, known_owner) = restrict(&file)?;
+    let (changed, _) = restrict(&file)?;
     report.changed += usize::from(changed);
-    if !known_owner {
-        return Err(
-            "文件所有者不受信任。请由管理员核实来源后重新部署，程序不会自动接管所有权。".into(),
-        );
-    }
     util::verify_admin_only_file(p)
 }
 fn visit(dir: &Path, report: &mut Report, stop: &AtomicBool, depth: u32) -> Result<(), String> {
     if depth > 96 {
         return Err("目录层级过深，已停止检查该分支".into());
     }
-    let _pinned = pin(dir, true, false)?;
-    util::verify_admin_only_dir(dir)?;
+    let mut pinned = Some(pin(dir, true, false)?);
+    if util::verify_admin_only_dir(dir).is_err() {
+        if depth == 0 {
+            // The installation root itself is never re-owned or re-ACL'd by the watcher.
+            util::verify_admin_only_dir(dir)?;
+        }
+        drop(pinned.take());
+        let edit = pin(dir, true, true)?;
+        let (changed, _) = restrict(&edit)?;
+        drop(edit);
+        if changed {
+            report.changed += 1;
+        }
+        pinned = Some(pin(dir, true, false)?);
+        util::verify_admin_only_dir(dir)?;
+    }
+    let _pinned = pinned;
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -247,6 +338,9 @@ fn dedicated(root: &Path) -> bool {
 }
 fn scan(root: &Path, stop: &AtomicBool) -> Report {
     let mut report = Report::default();
+    // Needed to re-own files moved into the admin-only tree by a personal account.
+    let _ = enable_privilege("SeRestorePrivilege");
+    let _ = enable_privilege("SeTakeOwnershipPrivilege");
     if !dedicated(root) {
         report
             .issues
