@@ -499,6 +499,30 @@ fn commit(p: &Path, s: &mut Store) -> Result<(), String> {
     Ok(())
 }
 
+/// Non-sensitive UI preferences stored next to the manager executable
+/// (`<program dir>\settings.json`). Missing/invalid values fall back to Auto.
+const SETTINGS_FILE: &str = "settings.json";
+pub fn settings_path() -> PathBuf {
+    root().join(SETTINGS_FILE)
+}
+pub fn load_theme_setting() -> Option<String> {
+    let path = settings_path();
+    let Ok(Some(text)) = read_primary(&path) else {
+        return None;
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
+    json.get("theme").and_then(|v| v.as_str()).map(str::to_owned)
+}
+pub fn save_theme_setting(value: &str) -> Result<(), String> {
+    let path = settings_path();
+    guard_path(&path)?;
+    let body = serde_json::to_string_pretty(&serde_json::json!({ "theme": value }))
+        .map_err(err)?;
+    write_atomic(&path, format!("{body}\n").as_bytes())?;
+    ensure_private_file(&path)
+}
+
 pub fn backup() -> Result<Store, String> {
     let p = store_path().with_extension("json.bak");
     guard_path(&p)?;

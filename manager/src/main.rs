@@ -285,6 +285,11 @@ impl App {
     fn new(ctx: &egui::Context, window: &impl raw_window_handle::HasWindowHandle) -> Self {
         setup_fonts(ctx);
         let mut app = Self::empty();
+        app.appearance.apply_initial_mode(
+            store::load_theme_setting()
+                .as_deref()
+                .and_then(appearance::Mode::from_value),
+        );
         app.appearance.attach(ctx, window);
         app.init();
         app
@@ -358,6 +363,18 @@ impl App {
             }
         }
         self.environment.schedule(self.env_error.is_empty());
+    }
+
+    /// Persist the theme choice only while the manager is in its normal working state
+    /// (layout valid, store loaded, exclusive writer lock held). On directory/permission or
+    /// lock errors the in-memory choice changes but nothing is written.
+    fn save_theme_setting(&mut self) {
+        if !self.env_error.is_empty() || self.writer.is_none() {
+            return;
+        }
+        if let Err(e) = store::save_theme_setting(self.appearance.mode_value()) {
+            self.warn(&format!("保存界面设置失败: {e}"));
+        }
     }
 
     fn selected_record(&self) -> Option<&Record> {
@@ -594,6 +611,9 @@ impl App {
                 ui.disable();
             }
             self.appearance.controls(ui);
+            if self.appearance.take_changed() {
+                self.save_theme_setting();
+            }
             if !self.env_error.is_empty() {
                 ui.colored_label(pal.red, "写入已暂停");
             }

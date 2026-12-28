@@ -4,7 +4,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     #[default]
     Auto,
     Light,
@@ -16,6 +16,21 @@ impl Mode {
             Self::Auto => Self::Light,
             Self::Light => Self::Dark,
             Self::Dark => Self::Auto,
+        }
+    }
+    pub fn as_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+    pub fn from_value(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
         }
     }
     fn name(self) -> &'static str {
@@ -91,8 +106,23 @@ pub struct Appearance {
     last: Option<Instant>,
     applied: Option<(bool, bool)>,
     pub glass: bool,
+    changed: bool,
 }
 impl Appearance {
+    /// Apply the persisted user choice before the first native theme sync.
+    pub fn apply_initial_mode(&mut self, mode: Option<Mode>) {
+        if let Some(mode) = mode {
+            self.mode = mode;
+            self.last = None;
+            self.applied = None;
+        }
+    }
+    pub fn mode_value(&self) -> &'static str {
+        self.mode.as_value()
+    }
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
     pub fn attach(&mut self, ctx: &egui::Context, target: &impl HasWindowHandle) {
         if let Ok(window) = target.window_handle() {
             if let RawWindowHandle::Win32(w) = window.as_raw() {
@@ -177,6 +207,7 @@ impl Appearance {
         }
         if response.clicked() {
             self.mode = self.mode.next();
+            self.changed = true;
             self.last = None;
             ui.ctx().request_repaint();
         }
@@ -220,7 +251,23 @@ mod tests {
                 out.textures_delta.clear();
             }
             assert_eq!(state.mode, expected);
+            assert!(state.take_changed());
+            assert!(!state.take_changed());
         }
+    }
+    #[test]
+    fn persisted_mode_values_roundtrip() {
+        for mode in [Mode::Auto, Mode::Dark, Mode::Light] {
+            assert_eq!(Mode::from_value(mode.as_value()), Some(mode));
+        }
+        assert_eq!(Mode::from_value(" DARK "), Some(Mode::Dark));
+        assert_eq!(Mode::from_value(""), None);
+        assert_eq!(Mode::from_value("system"), None);
+        let mut state = Appearance::default();
+        state.apply_initial_mode(Some(Mode::Dark));
+        assert_eq!(state.mode_value(), "dark");
+        state.apply_initial_mode(None);
+        assert_eq!(state.mode_value(), "dark");
     }
     #[test]
     fn three_buttons_have_the_same_size() {
