@@ -13,10 +13,12 @@
 //!                                     record's allowed users + admin/SYSTEM)
 //!
 //! One global SYSTEM task per installation (`Elevate-Game-<16 hex>`, derived from the
-//! program directory) serves every password / standard-mode record in that installation;
+//! program directory) serves every non-password-mode record in that installation;
 //! multiple deployments on the same computer therefore keep independent tasks.
-//! password-mode records additionally have their own per-record token-host task, and
-//! interactive records keep their own per-user task.
+//! password-mode records additionally have their own per-record token-host task.
+//! standard ("automatic elevation") records have no per-record task: the global SYSTEM
+//! task runs them, using the logged-on user's existing full admin token when that user is
+//! an administrator, or a one-off S4U admin token when the user is a standard user.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +52,6 @@ pub fn is_global_game_task(name: &str) -> bool {
 }
 
 pub const MODE_PASSWORD: &str = "password";
-pub const MODE_INTERACTIVE: &str = "interactive";
 pub const MODE_STANDARD: &str = "standard";
 
 /// A single Win32 directory component, also safe as a key file stem.
@@ -147,10 +148,6 @@ pub struct RecordEntry {
 }
 
 impl RecordEntry {
-    pub fn is_interactive(&self) -> bool {
-        self.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
-    }
-
     pub fn is_standard(&self) -> bool {
         self.mode.eq_ignore_ascii_case(MODE_STANDARD)
     }
@@ -167,7 +164,7 @@ impl RecordEntry {
         if let Some(reason) = name_error(&self.name) {
             return Err(format!("记录名称无效: {}", reason));
         }
-        if !self.is_interactive() && !self.is_standard() && !self.is_password() {
+        if !self.is_standard() && !self.is_password() {
             return Err(format!("记录 {} 的模式无效: '{}'", self.id, self.mode));
         }
         if !valid_launch_key(&self.launch_key) {
@@ -192,26 +189,12 @@ impl RecordEntry {
             {
                 return Err(format!("记录 {} 的可提权用户配置无效", self.name));
             }
-        } else if self.is_standard() {
+        } else {
             if !self.admin_account.is_empty()
                 || !self.helper_task.is_empty()
                 || !is_global_game_task(&self.game_task)
             {
-                return Err(format!("记录 {} 的标准用户模式配置不完整", self.name));
-            }
-            if self.allowed_sids.is_empty()
-                || self.allowed_sids.len() != self.allowed_users.len()
-                || !self.allowed_sids.iter().all(|s| sid_ok(s))
-            {
-                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
-            }
-        } else {
-            if self.admin_account.is_empty()
-                || !self.helper_task.is_empty()
-                || self.game_task.is_empty()
-                || is_global_game_task(&self.game_task)
-            {
-                return Err(format!("记录 {} 的免打扰模式配置不完整", self.name));
+                return Err(format!("记录 {} 的自动提权模式配置不完整", self.name));
             }
             if self.allowed_sids.is_empty()
                 || self.allowed_sids.len() != self.allowed_users.len()
@@ -285,33 +268,32 @@ mod tests {
              "launch_key":"0123456789abcdef0123456789abcdef"},
             {"id":"r101","name":"标准","allowed_users":["u2"],"allowed_sids":["S-1-5-21-1-1003"],
              "game_task":"Elevate-Game-fedcba9876543210","mode":"standard",
-             "launch_key":"fedcba9876543210fedcba9876543210"},
-            {"id":"r102","name":"免打扰","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
-             "allowed_users":["adm"],"allowed_sids":["S-1-5-21-1-1001"],
-             "game_task":"Elevate-r102-Game","mode":"interactive",
-             "launch_key":"00112233445566778899aabbccddeeff"}
+             "launch_key":"fedcba9876543210fedcba9876543210"}
           ]
         }"#;
         let store = StoreFile::parse(text).unwrap();
-        assert_eq!(store.records.len(), 3);
+        assert_eq!(store.records.len(), 2);
         assert_eq!(store.by_name("测试 A").unwrap().id, "r100");
         assert_eq!(store.by_name("标准").unwrap().id, "r101");
         assert!(store.by_name("..").is_none());
-        assert_eq!(store.by_id("R102").unwrap().name, "免打扰");
+        assert_eq!(store.by_id("R101").unwrap().name, "标准");
         for r in &store.records {
             r.validate().unwrap();
         }
         assert!(StoreFile::parse(r#"{"version":2,"records":[]}"#).is_err());
         assert!(StoreFile::parse("{").is_err());
-        // missing / invalid key, wrong task config, mode mismatch
+        // missing / invalid key, wrong task config, removed interactive mode
         let mut bad = store.records[0].clone();
         bad.launch_key.clear();
         assert!(bad.validate().is_err());
         let mut bad = store.records[1].clone();
         bad.helper_task = "x".into();
         assert!(bad.validate().is_err());
-        let mut bad = store.records[2].clone();
-        bad.mode = "standard".into();
+        let mut bad = store.records[1].clone();
+        bad.mode = "interactive".into();
+        assert!(bad.validate().is_err());
+        let mut bad = store.records[1].clone();
+        bad.game_task = "Elevate-r101-Game".into();
         assert!(bad.validate().is_err());
     }
 

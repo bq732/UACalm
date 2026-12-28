@@ -54,7 +54,6 @@ pub const VT_BOOL: u16 = 11;
 pub const VT_UNKNOWN: u16 = 13;
 
 pub const TASK_LOGON_PASSWORD: i32 = 1;
-pub const TASK_LOGON_INTERACTIVE_TOKEN: i32 = 3;
 pub const TASK_LOGON_SERVICE_ACCOUNT: i32 = 5;
 pub const TASK_RUNLEVEL_HIGHEST: i32 = 1;
 pub const TASK_CREATE_OR_UPDATE: i32 = 6;

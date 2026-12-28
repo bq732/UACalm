@@ -81,9 +81,9 @@ pub struct Record {
     // Old fields are ignored by serde when opening existing manifests.
     pub helper_task: String,
     pub game_task: String,
-    /// "password" (dedicated admin account, two tasks), "interactive" (single interactive
-    /// task, the logged-on admin user's own elevated token is used) or "standard" (SYSTEM
-    /// task + one-off S4U admin token for the logged-on user).
+    /// "password" (dedicated admin account, credential helper task + global SYSTEM task)
+    /// or "standard" (automatic elevation: global SYSTEM task; an administrator's existing
+    /// elevated token is used when available, otherwise a one-off S4U admin token).
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default)]
@@ -111,19 +111,14 @@ impl Record {
     }
 
     pub fn can_revoke_stale(&self) -> bool {
-        !self.interactive()
-            && !self.admin_sid.is_empty()
+        !self.admin_sid.is_empty()
             && !matches!(self.pending.as_str(), "" | "创建" | "删除")
             && !self.allowed_sids.is_empty()
     }
 
-    pub fn interactive(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("interactive")
-    }
-
-    /// Third mode: standard-user elevation. A SYSTEM task runs SessionLauncher, which
-    /// S4U-logs-on the active session's user (must be in allowed_sids) with Administrators
-    /// added to that one-off token. No admin account, no stored password, no helper task.
+    /// Automatic-elevation mode: no admin account/password and no helper task. The global
+    /// SYSTEM task launches as an allowed logged-on user: an administrator gets their
+    /// existing elevated token; a standard user gets a one-off S4U admin token.
     pub fn standard(&self) -> bool {
         self.mode.eq_ignore_ascii_case("standard")
     }
@@ -256,7 +251,7 @@ impl Store {
                 return Err("改名目标无效或与其他记录重名".into());
             }
             let id = &rec.id;
-            let (helper, local_game) = task_names(id);
+            let (helper, _) = task_names(id);
             let good_id = id.len() >= 2
                 && id.len() <= 32
                 && id.starts_with('r')
@@ -294,16 +289,9 @@ impl Store {
             if !good_id
                 || !ids.insert(id.to_ascii_lowercase())
                 || !key_ok
-                || (rec.interactive()
-                    && (!rec.helper_task.is_empty()
-                        || rec.admin_created_by_tool
-                        || rec.allowed_users.len() != 1
-                        || !rec.allowed_users[0].eq_ignore_ascii_case(&rec.admin_account)
-                        || rec.game_task != local_game))
-                || (!rec.interactive()
-                    && (!rec.mode.eq_ignore_ascii_case("password")
-                        || helper != rec.helper_task
-                        || !rec.game_task.eq_ignore_ascii_case(&global_task)))
+                || !rec.mode.eq_ignore_ascii_case("password")
+                || helper != rec.helper_task
+                || !rec.game_task.eq_ignore_ascii_case(&global_task)
                 || !valid_account(&rec.admin_account)
                 || rec.allowed_users.iter().any(|u| !valid_account(u))
                 || !(matches!(

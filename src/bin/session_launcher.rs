@@ -1,5 +1,5 @@
-// No console window: in interactive self-elevation mode Task Scheduler starts this exe
-// inside the user's session; a console-subsystem exe would flash a black console window.
+// No console window: the global SYSTEM scheduled task starts this exe in session 0; a
+// console-subsystem exe would flash a black console window.
 // Logs are written to session-launcher.log (only fixed audit event names are persisted).
 #![windows_subsystem = "windows"]
 
@@ -9,13 +9,11 @@
 //! the private `<program dir>\records.json`; the record is named inside the authenticated
 //! payload (record name + per-record launch key).
 //!
-//! Started by the global SYSTEM scheduled task (all password / standard records share it,
-//! parallel runs allowed), whose action arguments end with `"$(Arg0)"`:
+//! Started by the global SYSTEM scheduled task (all password / automatic-elevation records
+//! share it, parallel runs allowed), whose action arguments end with `"$(Arg0)"`:
 //!   SessionLauncher.exe /admin /task /debug "$(Arg0)"
-//! Interactive records keep their own per-user task:
-//!   SessionLauncher.exe /self /debug "$(Arg0)"
 //!
-//! SessionTrigger.exe (standard user) calls `IRegisteredTask::Run(<payload>)`; Task
+//! SessionTrigger.exe (allowed user) calls `IRegisteredTask::Run(<payload>)`; Task
 //! Scheduler substitutes it for `$(Arg0)`, so the target is passed directly in the command
 //! line — no spool file involved.
 //!
@@ -25,9 +23,8 @@
 //!     every record (mode, accounts, task names, allowed SIDs, launch key);
 //!   * the payload must carry the record's per-record launch key (only readable by that
 //!     record's allowed users), checked against records.json;
-//!   * only `/admin /task [/debug]` (password/standard) or `/self [/debug]` (interactive)
-//!     plus exactly ONE positional payload argument;
-//!   * the payload is "<relative target>|<expanded program path>|<expanded working dir>";
+//!   * only `/admin /task [/debug]` plus exactly ONE positional payload argument;
+//!   * the payload is "<record name>|<launch key>|<relative target>|<expanded program path>|<expanded working dir>";
 //!     the relative target must resolve to an existing `.exe` or `.lnk` that canonically
 //!     stays inside the named record folder;
 //!   * `.lnk` shortcuts are resolved by SessionLauncher itself (IShellLinkW, no cmd/ShellExecute):
@@ -114,7 +111,6 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     let mut admin = false;
-    let mut self_mode = false;
     let mut debug = false;
     let mut positional: Vec<String> = Vec::new();
     let mut bad: Option<String> = None;
@@ -125,8 +121,6 @@ fn main() {
             admin = true;
         } else if s.eq_ignore_ascii_case("/task") {
             // token-host mode is the only supported /admin method; flag accepted for compatibility
-        } else if s.eq_ignore_ascii_case("/self") {
-            self_mode = true;
         } else if s.eq_ignore_ascii_case("/debug") {
             debug = true;
         } else if s.eq_ignore_ascii_case("/?")
@@ -164,17 +158,6 @@ fn main() {
         return;
     };
 
-    // Interactive self-elevation mode: Task Scheduler starts THIS process with the logged-on
-    // admin user's own elevated token (LogonType InteractiveToken + highest privileges).
-    // There is no SYSTEM task and no helper; we launch the validated target directly.
-    if rec.is_interactive() {
-        run_interactive(&rec, &spec, &rel, &target_path, self_mode, admin);
-        return;
-    }
-    if self_mode {
-        log("ERROR: /self is only valid for interactive-mode records; this record uses the SYSTEM task.");
-        return;
-    }
     if !is_system() {
         log(&format!(
             "ERROR: not running as SYSTEM. This executable is only meant to be started by the '{}' scheduled task.",
@@ -898,136 +881,89 @@ fn spawn_in_session_as_system(
 }
 
 // ---------------------------------------------------------------------------
-// Interactive mode (/self): Task Scheduler already gave us the user's elevated token
-// ---------------------------------------------------------------------------
-
-fn account_name_matches(full: &str, want: &str) -> bool {
-    let short = full.rsplit('\\').next().unwrap_or(full);
-    full.eq_ignore_ascii_case(want) || short.eq_ignore_ascii_case(want)
-}
-
-fn run_interactive(
-    rec: &RecordEntry,
-    spec: &LaunchSpec,
-    rel: &str,
-    target_path: &std::path::Path,
-    self_mode: bool,
-    admin_flag: bool,
-) {
-    if !self_mode {
-        log("ERROR: interactive-mode record: this executable must be started by its scheduled task (/self \"$(Arg0)\").");
-        return;
-    }
-    if admin_flag {
-        log("ERROR: /admin is not used in interactive mode (/self only).");
-        return;
-    }
-    // Must be the elevated token of the configured account (a plain double-click from an
-    // unelevated shell must not run targets with the filtered token / wrong account).
-    if !current_elevated() {
-        log("ERROR: interactive launcher is not elevated; refusing (start it through the record's scheduled task with highest privileges).");
-        return;
-    }
-    let acct = current_account_name().unwrap_or_default();
-    if acct.is_empty() || !account_name_matches(&acct, &rec.admin_account) {
-        log(&format!(
-            "ERROR: interactive launcher must run as '{}', but the current account is '{}'; refusing.",
-            rec.admin_account, acct
-        ));
-        return;
-    }
-    log(&format!(
-        "SessionLauncher starting (interactive/self): pid={} session={} elevated={} account={}",
-        std::process::id(),
-        current_session_id(),
-        current_elevated(),
-        acct
-    ));
-    log(&format!(
-        "Requested target: '{}' -> {}",
-        rel,
-        display_path(target_path)
-    ));
-    match spawn_as_self(spec) {
-        Ok(pid) => log(&format!(
-            "Launched ELEVATED as the interactive user (self). PID={}",
-            pid
-        )),
-        Err(e) => log(&format!("ERROR: {}", e)),
-    }
-    log("Done.");
-}
-
-/// Launch the validated program directly with our own (already elevated) token. The child
-/// inherits the interactive logon session (DPAPI, network credentials, profile, desktop).
-fn spawn_as_self(spec: &LaunchSpec) -> Result<u32, String> {
-    let locked = lock_validated_program(spec)
-        .map_err(|e| format!("pre-launch re-validation failed: {}", e))?;
-    let app_wide = to_wide(&spec.exe);
-    let mut cmdline_wide = spec.cmdline.clone();
-    let workdir_wide = spec.workdir.as_deref().map(to_wide).unwrap_or_default();
-    let workdir_ptr: LPCWSTR = if workdir_wide.is_empty() {
-        std::ptr::null()
-    } else {
-        workdir_wide.as_ptr()
-    };
-    // Build a proper environment block for our own (interactive) token.
-    let mut env: *mut c_void = std::ptr::null_mut();
-    let mut own_tok: HANDLE = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own_tok) } != 0 {
-        if unsafe { CreateEnvironmentBlock(&mut env, own_tok, 0) } == 0 {
-            env = std::ptr::null_mut();
-        }
-        unsafe { CloseHandle(own_tok) };
-    }
-    let desktop = to_wide("winsta0\\default");
-    let mut si: STARTUPINFOW = unsafe { zeroed() };
-    si.cb = size_of::<STARTUPINFOW>() as u32;
-    si.lpDesktop = desktop.as_ptr() as LPWSTR;
-    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
-    let ok = unsafe {
-        CreateProcessW(
-            app_wide.as_ptr(),
-            cmdline_wide.as_mut_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
-            env,
-            workdir_ptr,
-            &si,
-            &mut pi,
-        )
-    };
-    let err = last_error_string();
-    let pid = pi.dwProcessId;
-    unsafe {
-        if !env.is_null() {
-            DestroyEnvironmentBlock(env);
-        }
-        if ok != 0 {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
-    if ok == 0 {
-        return Err(format!("CreateProcess failed: {}", err));
-    }
-    drop(locked);
-    Ok(pid)
-}
-
-// ---------------------------------------------------------------------------
-// Standard-user elevation mode: the SYSTEM task starts this exe, which performs an
-// S4U logon of the active session's user with Administrators added to that one token
-// (SeTcbPrivilege), then starts the validated target with the token's full (linked)
-// elevation token in the same session. No admin account, password or helper task.
+// Automatic elevation mode ("standard"): the SYSTEM task starts this exe. For an allowed
+// user who is logged on:
+//   * administrator: use the user's existing elevated token (the logon token itself when
+//     it is already full, or its UAC-linked token when split) — a real interactive logon
+//     token, so DPAPI, network credentials and the user profile work normally;
+//   * standard user: perform a one-off S4U logon with Administrators and the logon SID
+//     added to that token (SeTcbPrivilege). Such an S4U token has no password-derived
+//     credentials, so DPAPI and similar operations are restricted.
+// The validated target is then started in the same session. No admin account, password
+// or per-record helper task is needed.
 // ---------------------------------------------------------------------------
 
 struct StandardSession {
     session: u32,
     account: AccountName,
     logon_sid: Vec<u8>,
+    /// Owned elevated token of the logged-on administrator; None => S4U path.
+    admin_token: Option<HANDLE>,
+}
+impl Drop for StandardSession {
+    fn drop(&mut self) {
+        if let Some(h) = self.admin_token.take() {
+            unsafe { CloseHandle(h) };
+        }
+    }
+}
+
+/// Consume the session token `tok` (it is always closed or returned):
+///   * administrator with a full/default elevated token: return that token;
+///   * administrator with a UAC-split (Limited) token: return its linked elevated token
+///     (requires SeTcbPrivilege, already enabled by the SYSTEM launcher);
+///   * anyone else (or on any query failure): close it and return None -> S4U path.
+fn take_existing_admin_token(tok: HANDLE) -> Option<HANDLE> {
+    unsafe {
+        let mut kind: i32 = 0;
+        let mut len = 0u32;
+        if GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_TYPE_CLASS,
+            &mut kind as *mut i32 as *mut c_void,
+            size_of::<i32>() as u32,
+            &mut len,
+        ) == 0
+        {
+            CloseHandle(tok);
+            return None;
+        }
+        if kind == TOKEN_ELEVATION_TYPE_LIMITED {
+            let user_sid = token_user_sid_string(tok);
+            let mut linked = TOKEN_LINKED_TOKEN {
+                LinkedToken: std::ptr::null_mut(),
+            };
+            let got = GetTokenInformation(
+                tok,
+                TOKEN_LINKED_TOKEN_CLASS,
+                &mut linked as *mut TOKEN_LINKED_TOKEN as *mut c_void,
+                size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut len,
+            ) != 0
+                && !linked.LinkedToken.is_null();
+            let result = if got
+                && user_sid.is_some()
+                && user_sid == token_user_sid_string(linked.LinkedToken)
+                && token_is_elevated(linked.LinkedToken)
+            {
+                Some(linked.LinkedToken)
+            } else {
+                if got {
+                    CloseHandle(linked.LinkedToken);
+                }
+                None
+            };
+            CloseHandle(tok);
+            return result;
+        }
+        if (kind == TOKEN_ELEVATION_TYPE_FULL || kind == TOKEN_ELEVATION_TYPE_DEFAULT)
+            && token_is_elevated(tok)
+        {
+            return Some(tok);
+        }
+        CloseHandle(tok);
+        None
+    }
 }
 
 fn enable_privilege(name: &str) -> Result<(), String> {
@@ -1113,13 +1049,14 @@ fn standard_session(allowed: &[String]) -> Result<StandardSession, String> {
         let sid = token_user_sid_string(tok);
         let account = token_account_name(tok);
         let logon = token_logon_sid_bytes(tok);
-        unsafe { CloseHandle(tok) };
         let (Some(sid), Some(account), Some(logon_sid)) = (sid, account, logon) else {
+            unsafe { CloseHandle(tok) };
             last = format!("cannot read the logged-on account of session {}", session);
             continue;
         };
         let allowed_now = allowed.iter().any(|s| s.eq_ignore_ascii_case(&sid));
         if !allowed_now {
+            unsafe { CloseHandle(tok) };
             last = format!(
                 "the user of session {} ({}) is not in this record's allowed list",
                 session,
@@ -1127,10 +1064,13 @@ fn standard_session(allowed: &[String]) -> Result<StandardSession, String> {
             );
             continue;
         }
+        // Keep the session token to derive the user's existing full admin token (if any).
+        let admin_token = take_existing_admin_token(tok);
         return Ok(StandardSession {
             session,
             account,
             logon_sid,
+            admin_token,
         });
     }
     Err(last)
@@ -1414,6 +1354,21 @@ fn primary_for_session(token: HANDLE, session: u32) -> Result<HANDLE, String> {
         if ok == 0 || primary.is_null() {
             return Err(format!("DuplicateTokenEx failed: {}", last_error_string()));
         }
+        // Existing logon-linked tokens already carry the session id; only write it when
+        // needed so this works even if the duplicated token cannot adjust the session.
+        let mut cur: u32 = 0;
+        let mut cur_len = 0u32;
+        if GetTokenInformation(
+            primary,
+            TOKEN_SESSION_ID_CLASS,
+            &mut cur as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+            &mut cur_len,
+        ) != 0
+            && cur == session
+        {
+            return Ok(primary);
+        }
         let mut sess = session;
         if SetTokenInformation(
             primary,
@@ -1430,9 +1385,22 @@ fn primary_for_session(token: HANDLE, session: u32) -> Result<HANDLE, String> {
     }
 }
 
-fn launch_standard(spec: &LaunchSpec, session: &StandardSession) -> Result<u32, String> {
-    let raw = s4u_admin_token(&session.account, &session.logon_sid)?;
-    let full = full_admin_token(raw)?;
+fn launch_standard(spec: &LaunchSpec, session: &mut StandardSession) -> Result<u32, String> {
+    // Administrators with an active logon get their real elevated token (DPAPI-capable,
+    // normal credentials/profile); standard users fall back to a one-off S4U admin token.
+    let (full, strategy) = match session.admin_token.take() {
+        Some(tok) => (tok, "existing-admin"),
+        None => {
+            let raw = s4u_admin_token(&session.account, &session.logon_sid)?;
+            (full_admin_token(raw)?, "s4u")
+        }
+    };
+    log(&format!(
+        "Launch token strategy: {} for {} (session {})",
+        strategy,
+        session.account.full(),
+        session.session
+    ));
     let primary = match primary_for_session(full, session.session) {
         Ok(p) => {
             unsafe { CloseHandle(full) };
@@ -1445,7 +1413,10 @@ fn launch_standard(spec: &LaunchSpec, session: &StandardSession) -> Result<u32, 
     };
     if !token_is_elevated(primary) {
         unsafe { CloseHandle(primary) };
-        return Err("S4U token is not elevated (filtered token and no linked token)".into());
+        return Err(format!(
+            "{} token is not elevated (filtered token and no linked token)",
+            strategy
+        ));
     }
     let _locked = match lock_validated_program(spec) {
         Ok(lock) => lock,
@@ -1517,17 +1488,14 @@ fn run_standard(rec: &RecordEntry, spec: &LaunchSpec, rel: &str, target_path: &s
         display_path(target_path)
     ));
     match standard_session(&rec.allowed_sids) {
-        Ok(s) => {
+        Ok(mut s) => {
             log(&format!(
-                "Standard-mode user: {} (session {})",
+                "Automatic-elevation user: {} (session {})",
                 s.account.full(),
                 s.session
             ));
-            match launch_standard(spec, &s) {
-                Ok(pid) => log(&format!(
-                    "Launched ELEVATED as the standard user with a one-off admin token. PID={}",
-                    pid
-                )),
+            match launch_standard(spec, &mut s) {
+                Ok(pid) => log(&format!("Launched ELEVATED. PID={}", pid)),
                 Err(e) => log(&format!("ERROR: {}", e)),
             }
         }
@@ -1546,10 +1514,9 @@ fn print_usage(system: bool) {
         out.push_str("ERROR: You are NOT running as SYSTEM. This utility can only work when running under SYSTEM.\n");
         out.push_str("       Start it through the scheduled task (or SessionTrigger.exe).\n\n");
     }
-    out.push_str("Usage://n");
-    out.push_str("  password/standard : SessionLauncher.exe /admin /task \"$(Arg0)\" [/debug]   (global SYSTEM task)\n");
-    out.push_str("  interactive       : SessionLauncher.exe /self \"$(Arg0)\" [/debug]           (per-record user task)\n\n");
-    out.push_str("Notes://n");
+    out.push_str("Usage:\n");
+    out.push_str("  password / automatic : SessionLauncher.exe /admin /task \"$(Arg0)\" [/debug]   (global SYSTEM task)\n\n");
+    out.push_str("Notes:\n");
     out.push_str(
         "  * There is no fixed install directory: the exe may live anywhere, but its own\n",
     );
@@ -1599,12 +1566,11 @@ fn print_usage(system: bool) {
     out.push_str(
         "    program never expands them and rejects any '%' left in the received paths.\n\n",
     );
-    out.push_str("  * /self (interactive): the record's own task runs as the logged-on admin account\n");
-    out.push_str("    with highest privileges; this process checks elevation + account, then launches.\n");
     out.push_str("  * /admin /task: password mode duplicates LauncherHelper.exe's elevated token and\n");
-    out.push_str("    patches the desktop ACL; standard mode performs a one-off S4U admin logon of\n");
-    out.push_str("    the active session's user (must be listed in the record's allowed_sids).\n\n");
-    out.push_str("Options://n");
+    out.push_str("    patches the desktop ACL; automatic-elevation mode looks up the active session\n");
+    out.push_str("    of an allowed user: an administrator's existing elevated token (full or UAC\n");
+    out.push_str("    linked token) is used as-is; a standard user gets a one-off S4U admin token.\n\n");
+    out.push_str("Options:\n");
     out.push_str("  /debug            Append the log to session-launcher.log in the runtime directory.\n");
     let _ = write!(std::io::stdout(), "{}", out);
 }

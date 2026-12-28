@@ -38,7 +38,7 @@ pub(super) fn account_picker(ui: &mut egui::Ui, field: &mut String, users: &[Str
 }
 
 pub(super) enum Destination {
-    /// 0 = 专用管理员账户，1 = 免打扰白名单，2 = 标准用户提权
+    /// 0 = 专用管理员账户，1 = 自动提权
     New(u8),
     Select(String),
     Overview,
@@ -62,8 +62,6 @@ impl NewForm {
         !self.name.is_empty()
             || self.create_new_admin != base.create_new_admin
             || self.admin_account != base.admin_account
-            || self.interactive_account != base.interactive_account
-            || self.standard != base.standard
             || !self.existing_pw.is_empty()
             || !self.allowed_users.is_empty()
             || self.initial != base.initial
@@ -81,18 +79,14 @@ impl NewForm {
                 .any(|s| !s.trim().is_empty());
             return if has_user { None } else { Some("请填写可提权用户") };
         }
-        let account = if self.interactive {
-            &self.interactive_account
-        } else {
-            &self.admin_account
-        };
+        let account = &self.admin_account;
         if account.trim().is_empty() {
             Some("请填写管理员账户名")
-        } else if !self.interactive && self.create_new_admin {
+        } else if self.create_new_admin {
             ops::new_account_error(account)
-        } else if !self.interactive && self.existing_pw.is_empty() {
+        } else if self.existing_pw.is_empty() {
             Some("请填写已有账户的当前密码")
-        } else if !self.interactive && !self.policy.ready() {
+        } else if !self.policy.ready() {
             Some("请确认已读取该账户的系统登录设置")
         } else {
             None
@@ -129,8 +123,7 @@ impl App {
             Destination::New(mode) => {
                 self.start_form();
                 if let Some(f) = &mut self.new_form {
-                    f.interactive = mode == 1;
-                    f.standard = mode == 2;
+                    f.standard = mode == 1;
                 }
             }
             Destination::Select(id) => {
@@ -185,7 +178,7 @@ impl Maintenance {
     pub(super) fn summary(self) -> &'static str {
         match self {
             Self::Repair => "更新运行时和配置，恢复任务权限。现有任务、密码和 Windows 登录策略保持不变。",
-            Self::Rebuild => "任务缺失、定义不符或上次重建未完成。将重建该记录所需的任务（免打扰任务 / 凭据任务 / 本实例全局 SYSTEM 任务），更新运行时和配置，恢复任务权限，保留 Windows 当前的登录策略。不会更改密码。",
+            Self::Rebuild => "任务缺失、定义不符或上次重建未完成。将重建该记录所需的任务（凭据任务 / 本实例全局 SYSTEM 任务），更新运行时和配置，恢复任务权限，保留 Windows 当前的登录策略。不会更改密码。",
             Self::Rotate => "专用账户将使用新的随机密码。旧密码无法恢复，操作中请勿关闭管理端。",
         }
     }
@@ -261,7 +254,7 @@ mod tests {
         };
         app.leave(dest, &ctx);
         assert!(!app.dirty());
-        assert!(app.new_form.as_ref().unwrap().interactive);
+        assert!(app.new_form.as_ref().unwrap().standard);
         assert!(app.edit.is_none() && app.selected.is_none());
         app.new_form.as_mut().unwrap().name = "草稿".into();
         app.navigate(Destination::Select("r1".into()), &ctx);
@@ -318,8 +311,8 @@ mod tests {
         assert!(form.missing().is_none());
         form.create_new_admin = false;
         assert_eq!(form.missing(), Some("请填写已有账户的当前密码"));
-        form.interactive = true;
-        form.interactive_account = "已有账户".into();
+        form.standard = true;
+        form.allowed_users = "测试".into();
         assert!(form.missing().is_none());
     }
 }

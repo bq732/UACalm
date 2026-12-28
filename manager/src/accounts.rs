@@ -189,35 +189,6 @@ pub fn query(name: &str) -> Result<(bool, bool, bool), String> {
     }
 }
 
-/// Microsoft-account sign-in name (email) when the local account is linked to an MSA.
-pub fn microsoft_principal(name: &str) -> Result<Option<String>, String> {
-    unsafe {
-        let w = wide(name);
-        let mut buf: *mut u8 = std::ptr::null_mut();
-        let rc = NetUserGetInfo(std::ptr::null(), w.as_ptr(), 24, &mut buf);
-        if rc != NERR_SUCCESS {
-            return Err(format!(
-                "NetUserGetInfo(level 24, '{}') failed: code {}",
-                name, rc
-            ));
-        }
-        let out = if buf.is_null() {
-            None
-        } else {
-            let info = &*(buf as *const USER_INFO_24);
-            if info.internet_identity != 0 && !info.internet_principal_name.is_null() {
-                Some(session_launcher::util::from_wide_ptr(
-                    info.internet_principal_name,
-                ))
-            } else {
-                None
-            }
-        };
-        NetApiBufferFree(buf as *mut c_void);
-        Ok(out)
-    }
-}
-
 /// Resolve local SAM accounts without searching a same-named domain account.
 pub fn local_sid(name: &str) -> Result<String, String> {
     #[repr(C)]

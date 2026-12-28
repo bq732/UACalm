@@ -41,8 +41,8 @@ pub fn check(r: &Record) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn allow_rotation(managed: bool, interactive: bool, refs: usize) -> Result<(), String> {
-    if !managed || interactive || refs > 0 {
+pub fn allow_rotation(managed: bool, refs: usize) -> Result<(), String> {
+    if !managed || refs > 0 {
         return Err("仅允许轮换本工具创建且未共享的专用本地账户密码".into());
     }
     Ok(())
@@ -58,9 +58,8 @@ mod tests {
     }
     #[test]
     fn protected_accounts() {
-        assert!(allow_rotation(false, false, 0).is_err());
-        assert!(allow_rotation(true, false, 1).is_err());
-        assert!(allow_rotation(true, true, 0).is_err());
-        assert!(allow_rotation(true, false, 0).is_ok())
+        assert!(allow_rotation(false, 0).is_err());
+        assert!(allow_rotation(true, 1).is_err());
+        assert!(allow_rotation(true, 0).is_ok())
     }
 }

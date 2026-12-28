@@ -475,9 +475,6 @@ pub fn desktop_cleanup_residue() -> Result<String, String> {
 fn game_task_args() -> &'static str {
     r#"/admin /task "$(Arg0)""#
 }
-fn interactive_task_args() -> &'static str {
-    r#"/self "$(Arg0)""#
-}
 fn helper_task_args(id: &str) -> String {
     format!("/record {}", id)
 }
@@ -495,7 +492,7 @@ pub fn register_global_game_task() -> Result<(), String> {
         user_id: "SYSTEM".to_string(),
         logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
         password: None,
-        description: "ElevatorManager global SYSTEM launcher (password/standard records of this installation)"
+        description: "ElevatorManager global SYSTEM launcher (password/automatic-elevation records of this installation)"
             .to_string(),
         exec_time_limit: "PT5M".to_string(),
         parallel: true,
@@ -572,51 +569,6 @@ pub fn register_helper_task(record: &Record, password: &str) -> Result<(), Strin
     tscom::register_task(&spec).map_err(|e| format!("注册凭据任务 ({}): {}", record.helper_task, e))
 }
 
-/// Interactive self-elevation mode: one task, principal = the existing admin account,
-/// "run only when user is logged on" (InteractiveToken, no password), highest privileges,
-/// no triggers. Task Scheduler starts SessionLauncher.exe with the user's own elevated token;
-/// SessionLauncher (/self) then launches the target directly.
-pub fn register_interactive_task(record: &Record) -> Result<(), String> {
-    let runtime = store::runtime_root();
-    let exe = runtime.join(LAUNCHER_EXE);
-    let mut candidates: Vec<String> =
-        vec![format!("{}\\{}", computer_name(), record.admin_account)];
-    if let Ok(sid) = accounts::local_sid(&record.admin_account) {
-        candidates.push(sid);
-    }
-    if let Ok(Some(email)) = accounts::microsoft_principal(&record.admin_account) {
-        if !email.is_empty() {
-            candidates.push(format!("MicrosoftAccount\\{}", email));
-        }
-    }
-    let mut last_err = String::new();
-    for uid in candidates {
-        let spec = tscom::TaskSpec {
-            name: record.game_task.clone(),
-            exe: util::display_path(&exe),
-            args: interactive_task_args().to_string(),
-            workdir: util::display_path(&runtime),
-            user_id: uid.clone(),
-            logon_type: tscom::TASK_LOGON_INTERACTIVE_TOKEN,
-            password: None,
-            description: format!(
-                "ElevatorManager interactive self-launch task for record {}",
-                record.id
-            ),
-            exec_time_limit: "PT1M".to_string(),
-            parallel: false,
-        };
-        match tscom::register_task(&spec) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = format!("userId '{}': {}", uid, e),
-        }
-    }
-    Err(format!(
-        "注册免打扰任务 ({}) 失败: {}",
-        record.game_task, last_err
-    ))
-}
-
 /// Lock down a task's security descriptor:
 ///   * FULL control only for SYSTEM / Administrators (TrustedInstaller allowed);
 ///   * one run-only `0x1200a9` ACE per SID in `run_sids` (only "run", never modify);
@@ -673,16 +625,11 @@ pub fn lock_task_acl(task_name: &str, run_sids: &[String]) -> Result<(), String>
     ))
 }
 
-/// Lock the record's launch task ACL: interactive records keep their own per-record task
-/// (run-only for the allowed users = the admin account itself); password/standard records
-/// use the shared global SYSTEM task (run-only for Authenticated Users; requests are
+/// Lock the record's launch task ACL: every record (password and automatic-elevation)
+/// uses the shared global SYSTEM task (run-only for Authenticated Users; requests are
 /// authenticated by the per-record launch key).
-pub fn apply_game_task_acl(record: &Record) -> Result<(), String> {
-    if record.interactive() {
-        lock_task_acl(&record.game_task, &record.allowed_sids)
-    } else {
-        lock_global_game_task_acl()
-    }
+pub fn apply_game_task_acl(_record: &Record) -> Result<(), String> {
+    lock_global_game_task_acl()
 }
 
 #[path = "lifecycle.rs"]

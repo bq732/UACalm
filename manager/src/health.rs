@@ -11,14 +11,6 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
             tscom::TASK_LOGON_PASSWORD,
             rec.admin_sid.as_str(),
         )
-    } else if rec.interactive() {
-        (
-            rec.game_task.as_str(),
-            LAUNCHER_EXE,
-            interactive_task_args().to_string(),
-            tscom::TASK_LOGON_INTERACTIVE_TOKEN,
-            rec.admin_sid.as_str(),
-        )
     } else {
         (
             global_task.as_str(),
@@ -88,8 +80,6 @@ fn task_checks(rec: &Record, helper: bool) -> Result<(), String> {
     };
     let run_sids: Vec<String> = if helper {
         Vec::new()
-    } else if rec.interactive() {
-        rec.allowed_sids.clone()
     } else {
         vec![session_launcher::record::AUTHENTICATED_USERS_SID.to_string()]
     };
@@ -187,7 +177,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     if record.standard() {
         push(
             true,
-            "标准用户提权模式：以登录用户自身的一次性管理员令牌运行（不创建/不改动任何账户）".into(),
+            "自动提权模式：管理员登录时使用其现有完整令牌（DPAPI 正常）；标准用户使用一次性 S4U 管理员令牌（DPAPI 受限）".into(),
         );
         let sids = identity::users(&record.allowed_users);
         match sids {
@@ -225,31 +215,21 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
                             "账户不在 Administrators 组".to_string()
                         },
                     );
-                    if record.interactive() {
-                        push(
-                            true,
-                            format!(
-                                "免打扰白名单模式：可提权用户固定为管理员账户本身（{}）",
-                                record.admin_account
-                            ),
-                        );
-                    } else {
-                        match accounts::is_microsoft_account(&record.admin_account) {
-                            Ok(true) => push(false, "管理员账户是 Microsoft 账户：专用管理员账户（存储密码）模式请使用本地管理员账户，请改用“新建专用本地管理员”或“免打扰白名单”模式".to_string()),
-                            Ok(false) => push(true, "管理员账户为本地账户（可使用专用管理员账户模式）".to_string()),
-                            Err(e) => push(false, format!("无法判断管理员账户是否为 Microsoft 账户: {}", e)),
+                    match accounts::is_microsoft_account(&record.admin_account) {
+                        Ok(true) => push(false, "管理员账户是 Microsoft 账户：专用管理员账户（存储密码）模式请使用本地管理员账户，请改用“新建专用本地管理员”或“自动提权”模式".to_string()),
+                        Ok(false) => push(true, "管理员账户为本地账户（可使用专用管理员账户模式）".to_string()),
+                        Err(e) => push(false, format!("无法判断管理员账户是否为 Microsoft 账户: {}", e)),
+                    }
+                    match read_policy(&record.admin_account, Some(&record.admin_sid)) {
+                        Ok(state) => {
+                            let r = state.before.rights;
+                            push(true,format!("Windows 直接分配的拒绝登录策略 · 本地{}，网络{}，远程桌面{}，服务{}",yn(r.interactive),yn(r.network),yn(r.remote_interactive),yn(r.service)));
+                            push(
+                                true,
+                                format!("登录界面隐藏状态 · {}", yn(state.before.hidden)),
+                            );
                         }
-                        match read_policy(&record.admin_account, Some(&record.admin_sid)) {
-                            Ok(state) => {
-                                let r = state.before.rights;
-                                push(true,format!("Windows 直接分配的拒绝登录策略 · 本地{}，网络{}，远程桌面{}，服务{}",yn(r.interactive),yn(r.network),yn(r.remote_interactive),yn(r.service)));
-                                push(
-                                    true,
-                                    format!("登录界面隐藏状态 · {}", yn(state.before.hidden)),
-                                );
-                            }
-                            Err(e) => push(false, format!("读取系统登录策略失败。{e}")),
-                        }
+                        Err(e) => push(false, format!("读取系统登录策略失败。{e}")),
                     }
                 }
             }
@@ -272,15 +252,10 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
                 Err(e) => push(false, format!("{}异常：{}", label, e)),
             }
         }
-    } else if record.standard() {
+    } else {
         match task_checks(record, false) {
             Ok(()) => push(true, "全局 SYSTEM 任务身份、操作、触发器与权限正常".into()),
             Err(e) => push(false, format!("全局 SYSTEM 任务异常：{}", e)),
-        }
-    } else {
-        match task_checks(record, false) {
-            Ok(()) => push(true, "免打扰任务身份、操作、触发器与权限正常".into()),
-            Err(e) => push(false, format!("免打扰任务异常：{}", e)),
         }
     }
     out
