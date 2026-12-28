@@ -37,16 +37,17 @@ pub fn colors(dark: bool) -> Palette {
             on_accent: rgb(4, 32, 47),
             green: rgb(107, 226, 162),
             red: rgb(255, 153, 161),
-            bg: rgb(29, 31, 36),
+            bg: rgb(19, 20, 22),
             line: glass(255, 255, 255, 29),
             tint: rgb(41, 69, 88),
-            card: glass(48, 50, 56, 130),
-            control: rgb(60, 62, 68),
+            card: glass(44, 45, 48, 150),
+            control: rgb(56, 58, 62),
             // Layers tuned like Arke's Acrylic material: the frame (sidebar + caption) is
             // the base layer at ~0.60 opacity; the content pane adds ~0.20 more on top
             // (combined ~0.68), so the blurred desktop stays faintly visible through both.
-            pane: glass(44, 47, 54, 52),
-            base: glass(22, 24, 30, 153),
+            // Colours follow Arke's near-black dark theme (ground #101012, paper #1e1f22).
+            pane: glass(34, 34, 36, 52),
+            base: glass(16, 16, 18, 153),
             good: rgb(34, 65, 54),
         }
     } else {
@@ -106,13 +107,13 @@ pub fn install(ctx: &egui::Context, dark: bool) {
         let v = &mut s.visuals;
         v.panel_fill = c.bg;
         v.window_fill = if dark {
-            C::from_rgba_unmultiplied(41, 43, 48, 248)
+            C::from_rgba_unmultiplied(35, 36, 39, 250)
         } else {
             C::from_rgba_unmultiplied(251, 252, 254, 248)
         };
         v.window_stroke = egui::Stroke::new(1., c.line);
         v.extreme_bg_color = if dark {
-            C::from_rgb(34, 36, 41)
+            C::from_rgb(25, 26, 29)
         } else {
             C::WHITE
         };
