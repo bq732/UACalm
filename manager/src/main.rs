@@ -255,7 +255,7 @@ enum Confirm {
     Maintain(String, Maintenance, Zeroizing<String>),
     Restore,
     Desktop(Option<String>),
-    ClearLogs(String),
+    ClearLogs,
     ClearGlobalTask,
 }
 
@@ -443,9 +443,8 @@ impl App {
                     ui.label("将归档损坏的主清单，再恢复有效的 records.json.bak。恢复只涉及清单，请随后核对 Windows 实际状态。");
                 }
                 Confirm::Desktop(id)=>{ui.label(if id.is_some(){"移除本记录账户在当前桌面的权限项。请先关闭相关程序。"}else{"清理当前桌面中符合历史规则的残留权限项。请先关闭相关程序。"});}
-                Confirm::ClearLogs(id)=>{
-                    if let Some(i)=self.store.find(id){ui.strong(&self.store.records[i].name);}else{allow=false;}
-                    ui.label("清除共用运行目录中的启动日志及轮转副本（所有记录共用同一份日志）。此操作不可撤销。");
+                Confirm::ClearLogs=>{
+                    ui.label("清除共用运行目录中的启动日志及轮转副本（本实例所有记录共用同一份日志）。此操作不可撤销。");
                 }
                 Confirm::ClearGlobalTask=>{
                     ui.strong(store::global_game_task());
@@ -505,7 +504,7 @@ impl App {
                     ops::desktop_remove_sid_ace(&r.admin_sid)
                 }
                 Confirm::ClearGlobalTask => ops::clear_global_game_task(),
-                Confirm::ClearLogs(_) => {
+                Confirm::ClearLogs => {
                     ops::check_layout()?;
                     let runtime = store::runtime_root();
                     for base in ["session-launcher.log", "launcher-helper.log"] {
@@ -836,9 +835,15 @@ impl App {
                     surface(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui|{ui.strong(icon_text("\u{E8B7}","程序目录"));ui.colored_label(pal.mute,store::root().display().to_string());});
-                        if ui.button("清理历史桌面权限").clicked() {
-                            self.confirm = Some(Confirm::Desktop(None));
-                        }
+                        ui.add_space(4.);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("清理运行日志").clicked() {
+                                self.confirm = Some(Confirm::ClearLogs);
+                            }
+                            if ui.button("清理历史桌面权限").clicked() {
+                                self.confirm = Some(Confirm::Desktop(None));
+                            }
+                        });
                     });
                     ui.add_space(4.);
                     surface(ui).show(ui, |ui| {
@@ -1360,7 +1365,8 @@ impl App {
                 } else {
                     detail(ui,"账户 SID",&rec.admin_sid);
                 }
-                ui.add_space(4.);
+                ui.separator();
+                ui.strong(if rec.is_password() { "清理与恢复" } else { "恢复" });
                 ui.horizontal_wrapped(|ui|{
                     let enabled = matches!(rec.pending.as_str(),""|"更新"|"策略更新"|"修复"|"任务重建");
                     let reason = if rec.admin_sid.is_empty() && !rec.standard() {"请先核对账户身份"}
@@ -1373,13 +1379,7 @@ impl App {
                             Err(e) => self.warn(&format!("无法开始全面修复\n{e}")),
                         }
                     }
-                });
-                ui.separator();
-                ui.strong("清理与恢复");
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("清理运行日志").clicked(){self.confirm=Some(Confirm::ClearLogs(rec.id.clone()));}
-                    if ui.button("清理历史桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(None));}
-                    if !rec.interactive() && !rec.standard() && ui.button("清理本账户桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(Some(rec.id.clone())));}
+                    if rec.is_password() && ui.button("清理本账户桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(Some(rec.id.clone())));}
                 });
                 ui.separator();
                 ui.label(RichText::new("敏感操作").color(pal.red).strong());

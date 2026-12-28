@@ -199,7 +199,7 @@ impl Confirm {
             Self::Restore => "从备份恢复清单",
             Self::Desktop(Some(_)) => "清理本账户桌面权限",
             Self::Desktop(None) => "清理历史桌面权限",
-            Self::ClearLogs(_) => "清理运行日志",
+            Self::ClearLogs => "清理运行日志",
             Self::ClearGlobalTask => "删除全局 SYSTEM 任务",
         }
     }
