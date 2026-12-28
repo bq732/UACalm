@@ -4,13 +4,17 @@
 //!   <program dir>\
 //!       ElevatorManager.exe   (single portable exe; the three runtime exes are embedded)
 //!       records.json          (this store)
-//!       records\<id>\         (one per record; manager releases the runtime exes here)
+//!       records\<name>\       (user files only)
+//!       runtime\<id>\         (programs, configuration and logs)
 //!
 //! The program directory must be admin-only writable; `ops::ensure_layout` checks it.
 
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub use session_launcher::record::name_error;
 use session_launcher::record::RecordConfig;
 
 /// Directory containing the running manager executable (verbatim prefix stripped).
@@ -19,35 +23,42 @@ pub fn root() -> PathBuf {
         .ok()
         .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .expect("无法确定程序目录，已停止");
     PathBuf::from(session_launcher::util::display_path(&dir))
 }
 pub fn records_dir() -> PathBuf {
     root().join("records")
 }
+pub fn runtime_root() -> PathBuf {
+    root().join("runtime")
+}
 pub fn store_path() -> PathBuf {
     root().join("records.json")
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub id: String,
     pub name: String,
+    /// Reserved destination for rollback after an interrupted directory rename.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rename_to: String,
     pub admin_account: String,
+    #[serde(default)]
+    pub admin_sid: String,
+    #[serde(default)]
+    pub allowed_sids: Vec<String>,
+    #[serde(default)]
+    pub pending: String,
+    #[serde(default)]
+    pub remove_profile: bool,
+
     #[serde(default)]
     pub admin_created_by_tool: bool,
     #[serde(default)]
     pub allowed_users: Vec<String>,
-    #[serde(default)]
-    pub deny_interactive: bool,
-    #[serde(default)]
-    pub deny_network: bool,
-    #[serde(default)]
-    pub deny_remote_interactive: bool,
-    #[serde(default)]
-    pub deny_service: bool,
-    #[serde(default)]
-    pub hide_from_logon: bool,
+    // Account-wide Windows settings are never loaded from or written to a record.
+    // Old fields are ignored by serde when opening existing manifests.
     pub helper_task: String,
     pub game_task: String,
     /// "password" (dedicated admin account, two tasks) or "interactive" (single interactive
@@ -63,14 +74,35 @@ fn default_mode() -> String {
 }
 
 impl Record {
+    /// Keep the interrupted operation inside the journal marker. Older managers
+    /// reject unknown markers instead of silently forgetting a second operation.
+    pub fn rotation_resume(&self) -> Option<&str> {
+        match self.pending.as_str() {
+            "密码轮换" => Some(""),
+            other => other
+                .strip_prefix("密码轮换/")
+                .filter(|p| matches!(*p, "更新" | "策略更新" | "修复" | "任务重建")),
+        }
+    }
+
+    pub fn can_revoke_stale(&self) -> bool {
+        !self.interactive()
+            && !self.admin_sid.is_empty()
+            && !matches!(self.pending.as_str(), "" | "创建" | "删除")
+            && !self.allowed_sids.is_empty()
+    }
+
     pub fn interactive(&self) -> bool {
         self.mode.eq_ignore_ascii_case("interactive")
     }
     pub fn record_dir(&self) -> PathBuf {
-        records_dir().join(&self.id)
+        records_dir().join(&self.name)
+    }
+    pub fn runtime_dir(&self) -> PathBuf {
+        runtime_root().join(&self.id)
     }
     pub fn target_dir(&self) -> PathBuf {
-        self.record_dir().join("启动目标")
+        self.record_dir()
     }
     pub fn config(&self) -> RecordConfig {
         RecordConfig {
@@ -90,45 +122,166 @@ impl Record {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Store {
-    #[serde(default = "default_version")]
     pub version: u32,
-    #[serde(default)]
     pub records: Vec<Record>,
+    #[serde(skip)]
+    pub loaded: Option<String>,
 }
 
-fn default_version() -> u32 {
-    1
-}
+// The split layout must never be opened as an ID-based target tree.
+const FORMAT: u32 = 3;
 
 impl Default for Store {
     fn default() -> Self {
-        Store { version: 1, records: Vec::new() }
+        Store {
+            version: FORMAT,
+            records: Vec::new(),
+            loaded: None,
+        }
     }
 }
 
 impl Store {
     pub fn load() -> Result<Store, String> {
         let p = store_path();
-        if !p.exists() {
-            return Ok(Store::default());
+        if p.try_exists().map_err(err)? {
+            guard_path(&p)?;
+            session_launcher::util::verify_admin_only_file(&p)?;
         }
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("read '{}': {}", p.display(), e))?;
-        serde_json::from_str(&text).map_err(|e| format!("parse '{}': {}", p.display(), e))
+        match read_primary(&p) {
+            Ok(Some(text)) => parse(text),
+            Ok(None) => {
+                let has_data = |dir: PathBuf| -> Result<bool, String> {
+                    guard_path(&dir)?;
+                    Ok(dir.try_exists().map_err(err)?
+                        && fs::read_dir(dir).map_err(err)?.next().is_some())
+                };
+                if p.with_extension("json.bak").try_exists().map_err(err)?
+                    || has_data(records_dir())?
+                    || has_data(runtime_root())?
+                {
+                    Err("主清单缺失，检测到既有数据。请核对备份。".into())
+                } else {
+                    Ok(Self::default())
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let p = store_path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("mkdir '{}': {}", d.display(), e))?;
+    pub fn check_unchanged(&self) -> Result<(), String> {
+        self.check_unchanged_at(&store_path())
+    }
+
+    fn check_unchanged_at(&self, path: &Path) -> Result<(), String> {
+        if read_primary(path)? != self.loaded {
+            return Err(
+                "清单已在外部变化，请保留输入并核对磁盘上的记录，再还原修改以重新加载".into(),
+            );
         }
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {}", e))?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("write '{}': {}", tmp.display(), e))?;
-        if p.exists() {
-            let _ = std::fs::copy(&p, p.with_extension("json.bak"));
-        }
-        std::fs::rename(&tmp, &p).map_err(|e| format!("replace '{}': {}", p.display(), e))?;
         Ok(())
+    }
+
+    pub fn name_problem(&self, name: &str, except: Option<&str>) -> Option<&'static str> {
+        name_error(name).or_else(|| {
+            let key = name.to_uppercase();
+            self.records
+                .iter()
+                .any(|r| {
+                    Some(r.id.as_str()) != except
+                        && (r.name.to_uppercase() == key || r.rename_to.to_uppercase() == key)
+                })
+                .then_some("记录名称已被占用，请更换名称")
+        })
+    }
+    pub fn save(&mut self) -> Result<(), String> {
+        self.validate()?;
+        commit(&store_path(), self)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != FORMAT {
+            return Err("无法识别的清单版本".into());
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for rec in &self.records {
+            if let Some(reason) = name_error(&rec.name) {
+                return Err(reason.into());
+            }
+            if !names.insert(rec.name.to_uppercase()) {
+                return Err("记录名称重复".into());
+            }
+            if !rec.rename_to.is_empty()
+                && (name_error(&rec.rename_to).is_some()
+                    || !matches!(
+                        rec.pending
+                            .strip_prefix("密码轮换/")
+                            .unwrap_or(&rec.pending),
+                        "更新" | "策略更新"
+                    )
+                    || (rec.rename_to.to_uppercase() != rec.name.to_uppercase()
+                        && !names.insert(rec.rename_to.to_uppercase())))
+            {
+                return Err("改名目标无效或与其他记录重名".into());
+            }
+            let id = &rec.id;
+            let (helper, game) = task_names(id);
+            let good_id = id.len() >= 2
+                && id.len() <= 32
+                && id.starts_with('r')
+                && id[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if !good_id
+                || !ids.insert(id.to_ascii_lowercase())
+                || game != rec.game_task
+                || (rec.interactive()
+                    && (!rec.helper_task.is_empty()
+                        || rec.admin_created_by_tool
+                        || rec.allowed_users.len() != 1
+                        || !rec.allowed_users[0].eq_ignore_ascii_case(&rec.admin_account)))
+                || (!rec.interactive()
+                    && (!rec.mode.eq_ignore_ascii_case("password") || helper != rec.helper_task))
+                || !valid_account(&rec.admin_account)
+                || rec.allowed_users.iter().any(|u| !valid_account(u))
+                || !(matches!(
+                    rec.pending.as_str(),
+                    "" | "创建" | "删除" | "更新" | "策略更新" | "修复" | "任务重建"
+                ) || (rec.admin_created_by_tool && rec.rotation_resume().is_some()))
+                || (!rec.admin_sid.is_empty()
+                    && (!sid_ok(&rec.admin_sid)
+                        || rec.allowed_sids.len() != rec.allowed_users.len()
+                        || !rec.allowed_sids.iter().all(|s| sid_ok(s))))
+                || (rec.admin_sid.is_empty() && !rec.allowed_sids.is_empty())
+            {
+                return Err(format!(
+                    "记录 {:?} 的标识、模式、账户或任务字段异常，拒绝写入",
+                    id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist a prospective state before exposing it to the UI.
+    pub fn replace(&mut self, next: Vec<Record>) -> Result<(), String> {
+        let mut staged = self.clone();
+        staged.records = next;
+        staged.save()?;
+        *self = staged;
+        Ok(())
+    }
+    pub fn put(&mut self, rec: Record) -> Result<(), String> {
+        let mut next = self.records.clone();
+        if let Some(i) = self.find(&rec.id) {
+            next[i] = rec
+        } else {
+            next.push(rec)
+        }
+        self.replace(next)
+    }
+    pub fn forget(&mut self, id: &str) -> Result<(), String> {
+        let mut next = self.records.clone();
+        next.retain(|r| r.id != id);
+        self.replace(next)
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {
@@ -137,10 +290,27 @@ impl Store {
 
     /// How many other records reference this admin account name (case-insensitive).
     pub fn ref_count_admin_except(&self, account: &str, except_id: &str) -> usize {
-        self.records
-            .iter()
-            .filter(|r| r.id != except_id && r.admin_account.eq_ignore_ascii_case(account))
-            .count()
+        self.admin_references(account, except_id).count()
+    }
+
+    pub fn admin_references<'a>(
+        &'a self,
+        account: &'a str,
+        except_id: &'a str,
+    ) -> impl Iterator<Item = &'a Record> {
+        let sid = self
+            .find(except_id)
+            .map(|i| self.records[i].admin_sid.as_str())
+            .unwrap_or("");
+        self.records.iter().filter(move |r| {
+            r.id != except_id
+                && (r.admin_account.eq_ignore_ascii_case(account)
+                    || r.allowed_users
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(account))
+                    || (!sid.is_empty()
+                        && (r.admin_sid == sid || r.allowed_sids.iter().any(|s| s == sid))))
+        })
     }
 }
 
@@ -165,7 +335,7 @@ pub fn new_record_id(store: &Store) -> String {
             now_unix() & 0xFFFFF,
             r.iter().map(|b| format!("{:02x}", b)).collect::<String>()
         );
-        if store.find(&id).is_none() && !records_dir().join(&id).exists() {
+        if store.find(&id).is_none() && !runtime_root().join(&id).exists() {
             return id;
         }
         crate::ffi::random_bytes(&mut r);
@@ -174,23 +344,263 @@ pub fn new_record_id(store: &Store) -> String {
 }
 
 pub fn task_names(id: &str) -> (String, String) {
-    (format!("Elevate-{}-Helper", id), format!("Elevate-{}-Game", id))
+    (
+        format!("Elevate-{}-Helper", id),
+        format!("Elevate-{}-Game", id),
+    )
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn ensure_dirs() -> Result<(), String> {
-    let d = records_dir();
-    std::fs::create_dir_all(&d).map_err(|e| format!("mkdir '{}': {}", d.display(), e))?;
+    for d in [records_dir(), runtime_root()] {
+        std::fs::create_dir_all(&d).map_err(|e| format!("mkdir '{}': {}", d.display(), e))?;
+    }
     Ok(())
 }
 
-pub fn path_is_under(base: &Path, child: &Path) -> bool {
-    let b: Vec<String> = base
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect();
-    let c: Vec<String> = child
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect();
-    c.len() > b.len() && b.iter().zip(c.iter()).all(|(x, y)| x == y)
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+pub fn valid_text(s: &str) -> bool {
+    !s.trim().is_empty() && !s.chars().any(char::is_control)
+}
+fn valid_account(s: &str) -> bool {
+    valid_text(s) && !s.contains(['\\', '/', '"'])
+}
+fn sid_ok(s: &str) -> bool {
+    s.starts_with("S-1-")
+        && s[4..]
+            .split('-')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn guard_path(p: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_attributes() & 0x400 != 0 => {
+            Err(format!("拒绝处理重解析点 {}", p.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {}", p.display(), e)),
+    }
+}
+fn read_primary(p: &Path) -> Result<Option<String>, String> {
+    guard_path(p)?;
+    match fs::read_to_string(p) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取 {} 失败：{}", p.display(), e)),
+    }
+}
+fn parse(text: String) -> Result<Store, String> {
+    // Parse a single Windows UTF-8 signature, retaining exact bytes for backup and conflict checks.
+    let json = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut s: Store = serde_json::from_str(json).map_err(|e| format!("清单解析失败：{}", e))?;
+    s.validate()?;
+    s.loaded = Some(text);
+    Ok(s)
+}
+
+pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    guard_path(p)?;
+    let tmp = p.with_extension(format!("tmp-{}-{}", std::process::id(), now_unix()));
+    let mut f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(err)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    result.and_then(|_| fs::rename(&tmp, p)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存 {} 失败：{}", p.display(), e)
+    })
+}
+fn commit(p: &Path, s: &mut Store) -> Result<(), String> {
+    s.check_unchanged_at(p)?;
+    let new = serde_json::to_string_pretty(s).map_err(err)?;
+    if let Some(old) = &s.loaded {
+        let prior = parse(old.clone())?;
+        // Keep the last stable snapshot throughout a multi-step operation.
+        if prior.records.iter().all(|r| r.pending.is_empty()) {
+            write_atomic(&p.with_extension("json.bak"), old.as_bytes())?;
+        }
+    }
+    write_atomic(p, new.as_bytes())?;
+    s.loaded = Some(new);
+    Ok(())
+}
+
+pub fn backup() -> Result<Store, String> {
+    let p = store_path().with_extension("json.bak");
+    guard_path(&p)?;
+    session_launcher::util::verify_admin_only_file(&p)?;
+    parse(read_primary(&p)?.ok_or("无备份")?)
+}
+pub fn recover() -> Result<(), String> {
+    if Store::load().is_ok() {
+        return Err("当前主清单有效，请核对记录".into());
+    }
+    let s = backup()?;
+    let p = store_path();
+    guard_path(&p)?;
+    if p.try_exists().map_err(err)? {
+        let archive = p.with_extension(format!("json.bad-{}", now_unix()));
+        if archive.try_exists().map_err(err)? {
+            return Err("归档文件已存在，请稍后再试".into());
+        }
+        write_atomic(&archive, &fs::read(&p).map_err(err)?)?;
+    }
+    write_atomic(&p, s.loaded.unwrap().as_bytes())
+}
+
+pub fn writer_lock() -> Result<fs::File, String> {
+    lock_at(&store_path().with_extension("lock"))
+}
+fn lock_at(p: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    guard_path(p)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(p)
+        .map_err(|e| format!("无法获得独占写入锁，请关闭其他管理端：{}", e))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Record {
+        serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-r123-Game"}"#).unwrap()
+    }
+    #[test]
+    fn reject_invalid_manifest() {
+        for s in ["{}", "null", r#"{"version":2,"records":[]}"#, "{"] {
+            assert!(parse(s.into()).is_err())
+        }
+        let mut s = Store::default();
+        s.records.push(sample());
+        assert!(s.validate().is_ok());
+        s.records.push(sample());
+        assert!(s.validate().is_err());
+        s.records.pop();
+        s.records[0].id = "../x".into();
+        assert!(s.validate().is_err());
+        s.records[0] = sample();
+        s.records[0].name = "a\nb".into();
+        assert!(s.validate().is_err());
+    }
+    #[test]
+    fn exclusive_lock() {
+        let p = std::env::temp_dir().join(format!("elev-lock-{}.lck", std::process::id()));
+        let held = lock_at(&p).unwrap();
+        assert!(lock_at(&p).is_err());
+        drop(held);
+        drop(lock_at(&p).unwrap());
+        fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn referenced_admin_is_preserved() {
+        let mut a = sample();
+        a.admin_sid = "S-1-5-21-1".into();
+        let mut b = sample();
+        b.id = "r999".into();
+        b.admin_account = "bob".into();
+        b.allowed_sids.push(a.admin_sid.clone());
+        let s = Store {
+            records: vec![a, b],
+            ..Default::default()
+        };
+        assert_eq!(s.ref_count_admin_except("alice", "r123"), 1);
+    }
+    #[test]
+    fn recoverable_write_error() {
+        let dir = std::env::temp_dir().join(format!("elev-write-failure-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("records.json");
+        let mut s = Store::default();
+        commit(&p, &mut s).unwrap();
+        let stable = s.loaded.clone();
+        let bak = p.with_extension("json.bak");
+        fs::create_dir(&bak).unwrap();
+        s.records.push(sample());
+        assert!(commit(&p, &mut s).is_err());
+        assert_eq!(s.loaded, stable);
+        assert_eq!(read_primary(&p).unwrap(), stable);
+        fs::remove_dir(bak).unwrap();
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn replacement_blocked_by_reader_is_retryable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "store-sharing-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let p = dir.join("records.json");
+        let mut s = Store::default();
+        commit(&p, &mut s).unwrap();
+        let original = s.loaded.clone();
+        // Permit reads but deny replacement while a Windows consumer holds the file.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&p)
+            .unwrap();
+        s.records.push(sample());
+        assert!(commit(&p, &mut s).is_err());
+        assert_eq!(s.loaded, original);
+        assert_eq!(read_primary(&p).unwrap(), original);
+        assert!(!fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp-")));
+        drop(reader);
+        commit(&p, &mut s).unwrap();
+        assert_eq!(
+            parse(fs::read_to_string(&p).unwrap())
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            read_primary(&p.with_extension("json.bak")).unwrap(),
+            original
+        );
+        fs::remove_file(p.with_extension("json.bak")).unwrap();
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn stable_backup_and_conflicts() {
+        let p = std::env::temp_dir().join(format!(
+            "elev-store-{}-{}.json",
+            std::process::id(),
+            now_unix()
+        ));
+        let mut s = Store::default();
+        commit(&p, &mut s).unwrap();
+        let mut stale = s.clone();
+        let mut rec = sample();
+        rec.pending = "创建".into();
+        s.records.push(rec);
+        commit(&p, &mut s).unwrap();
+        assert!(commit(&p, &mut stale).is_err());
+        s.records[0].pending.clear();
+        commit(&p, &mut s).unwrap();
+        let bak = p.with_extension("json.bak");
+        assert_eq!(read_primary(&bak).unwrap(), stale.loaded);
+        fs::write(&p, "{").unwrap();
+        assert!(commit(&p, &mut s).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "{");
+        fs::remove_file(p).unwrap();
+        fs::remove_file(bak).unwrap();
+    }
 }

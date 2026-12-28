@@ -1,6 +1,6 @@
 // No console window: in interactive self-elevation mode Task Scheduler starts this exe
 // inside the user's session; a console-subsystem exe would flash a black console window.
-// Logs are written to session-launcher.log (both task definitions pass /debug).
+// Logs are written to session-launcher.log (only fixed audit event names are persisted).
 #![windows_subsystem = "windows"]
 
 //! SessionLauncher.exe — hardened Rust reimplementation of Kidades/SessionLauncher.
@@ -14,13 +14,13 @@
 //! line — no spool file involved.
 //!
 //! Hardening rules:
-//!   * the executable's own directory (the record directory) must be admin-only writable,
+//!   * the executable's own directory (the runtime directory) must be admin-only writable,
 //!     and `record.ini` in it defines the admin account and the task names (no fixed
 //!     install path, nothing sensitive is taken from the command line);
 //!   * only `/admin /task [/debug]` plus exactly ONE positional payload argument;
 //!   * the payload is "<relative target>|<expanded program path>|<expanded working dir>";
 //!     the relative target must resolve to an existing `.exe` or `.lnk` that canonically
-//!     stays inside the record's `启动目标` folder;
+//!     stays inside the named record folder;
 //!   * `.lnk` shortcuts are resolved by SessionLauncher itself (IShellLinkW, no cmd/ShellExecute):
 //!     the resolved `.exe`, its direct parent directory, the shortcut itself and its working
 //!     directory must be writable ONLY by SYSTEM / Administrators / TrustedInstaller
@@ -47,6 +47,33 @@ use session_launcher::util::*;
 use session_launcher::win::*;
 
 const HELPER_NAME: &str = "LauncherHelper.exe";
+
+fn parse_request(positional: &[String]) -> Option<(std::path::PathBuf, String, LaunchSpec)> {
+    let parts: Vec<&str> = positional[0].split('|').collect();
+    if parts.len() != 3 {
+        log(&format!(
+            "ERROR: malformed request payload '{}' (expected '<relative target>|<expanded program path>|<expanded working dir>'; use SessionTrigger.exe)",
+            positional[0]
+        ));
+        return None;
+    }
+    let (target_path, rel) = match resolve_target(parts[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!("ERROR: rejected target '{}': {}", parts[0], e));
+            return None;
+        }
+    };
+    let spec = match build_launch_from_request(&target_path, parts[1], parts[2]) {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("ERROR: {}", e));
+            return None;
+        }
+    };
+
+    Some((target_path, rel, spec))
+}
 
 fn main() {
     // Hard location gate + per-record config (record.ini drives mode / admin / task names).
@@ -136,29 +163,9 @@ fn main() {
     // $(Arg0) carries: "<relative target>|<expanded program path>|<expanded working dir or empty>".
     // '|' cannot appear in Windows paths, so the payload is unambiguous. Environment variables
     // must already have been expanded by SessionTrigger (as PR); any '%' left here is refused.
-    let parts: Vec<&str> = positional[0].split('|').collect();
-    if parts.len() != 3 {
-        log(&format!(
-            "ERROR: malformed request payload '{}' (expected '<relative target>|<expanded program path>|<expanded working dir>'; use SessionTrigger.exe)",
-            positional[0]
-        ));
+    let Some((target_path, rel, spec)) = parse_request(&positional) else {
         return;
-    }
-    let (target_path, rel) = match resolve_target(parts[0]) {
-        Ok(v) => v,
-        Err(e) => {
-            log(&format!("ERROR: rejected target '{}': {}", parts[0], e));
-            return;
-        }
     };
-    let spec = match build_launch_from_request(&target_path, parts[1], parts[2]) {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("ERROR: {}", e));
-            return;
-        }
-    };
-
     let cur_sess = current_session_id();
     let active = unsafe { WTSGetActiveConsoleSessionId() };
     log(&format!(
@@ -206,7 +213,10 @@ fn main() {
                 "Relaunched as SYSTEM inside active session {}. PID={}",
                 active, pid
             )),
-            Err(e) => log(&format!("ERROR: relaunch into active session failed: {}", e)),
+            Err(e) => log(&format!(
+                "ERROR: relaunch into active session failed: {}",
+                e
+            )),
         }
         return;
     }
@@ -252,10 +262,7 @@ fn inspect_helper(pid: u32) -> Result<HelperToken, String> {
         let expected = format!("{}\\{}", display_path(&rdir), HELPER_NAME);
         if !image.eq_ignore_ascii_case(&expected) {
             CloseHandle(hp);
-            return Err(format!(
-                "image path '{}' is not '{}'",
-                image, expected
-            ));
+            return Err(format!("image path '{}' is not '{}'", image, expected));
         }
         let mut tok: HANDLE = std::ptr::null_mut();
         let ok = OpenProcessToken(hp, TOKEN_DUPLICATE | TOKEN_QUERY, &mut tok);
@@ -268,7 +275,10 @@ fn inspect_helper(pid: u32) -> Result<HelperToken, String> {
         let sid = token_user_sid_string(tok).unwrap_or_default();
         if sid == "S-1-5-18" || sid == "S-1-5-19" || sid == "S-1-5-20" {
             CloseHandle(tok);
-            return Err(format!("token belongs to a built-in system account ({})", sid));
+            return Err(format!(
+                "token belongs to a built-in system account ({})",
+                sid
+            ));
         }
         if !token_is_elevated(tok) {
             CloseHandle(tok);
@@ -430,7 +440,10 @@ fn launch_elevated(
 
     log("=== PERMISSION PATCH DATA ===");
     log(&format!("User SID:  {}", user_sid));
-    log(&format!("Logon SID: {}", logon_sid.as_deref().unwrap_or("NULL")));
+    log(&format!(
+        "Logon SID: {}",
+        logon_sid.as_deref().unwrap_or("NULL")
+    ));
 
     // 3. Load (or create on first use) the admin account's profile.
     let mut wide_user = to_wide(&user_name);
@@ -477,7 +490,10 @@ fn launch_elevated(
     {
         let err = last_error_string();
         unsafe { CloseHandle(primary) };
-        return Err(format!("SetTokenInformation(TokenSessionId) failed: {}", err));
+        return Err(format!(
+            "SetTokenInformation(TokenSessionId) failed: {}",
+            err
+        ));
     }
 
     // 6. Start the validated program elevated in the user's desktop.
@@ -575,7 +591,11 @@ fn open_winlogon_token(session: u32) -> Option<HANDLE> {
                 continue;
             }
             let mut tok: HANDLE = std::ptr::null_mut();
-            let ok = OpenProcessToken(hp, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE, &mut tok);
+            let ok = OpenProcessToken(
+                hp,
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+                &mut tok,
+            );
             CloseHandle(hp);
             if ok != 0 && !tok.is_null() {
                 if token_user_sid_string(tok).as_deref() == Some("S-1-5-18") {
@@ -730,10 +750,7 @@ fn patch_handle(handle: HANDLE, name: &str, user_sid: &str, mask: &str) -> Resul
                 win32_error_string(rc)
             ));
         }
-        log(&format!(
-            "{}: DACL patched ({} ACE(s) added).",
-            name, added
-        ));
+        log(&format!("{}: DACL patched ({} ACE(s) added).", name, added));
         Ok(())
     }
 }
@@ -795,7 +812,10 @@ fn spawn_in_session_as_system(
     {
         let err = last_error_string();
         unsafe { CloseHandle(dup) };
-        return Err(format!("SetTokenInformation(TokenSessionId) failed: {}", err));
+        return Err(format!(
+            "SetTokenInformation(TokenSessionId) failed: {}",
+            err
+        ));
     }
 
     let mut env: *mut c_void = std::ptr::null_mut();
@@ -883,27 +903,8 @@ fn run_interactive(cfg: &RecordConfig, self_mode: bool, admin_flag: bool, positi
         ));
         return;
     }
-    let parts: Vec<&str> = positional[0].split('|').collect();
-    if parts.len() != 3 {
-        log(&format!(
-            "ERROR: malformed request payload '{}' (expected '<relative target>|<expanded program path>|<expanded working dir>'; use SessionTrigger.exe)",
-            positional[0]
-        ));
+    let Some((target_path, rel, spec)) = parse_request(positional) else {
         return;
-    }
-    let (target_path, rel) = match resolve_target(parts[0]) {
-        Ok(v) => v,
-        Err(e) => {
-            log(&format!("ERROR: rejected target '{}': {}", parts[0], e));
-            return;
-        }
-    };
-    let spec = match build_launch_from_request(&target_path, parts[1], parts[2]) {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("ERROR: {}", e));
-            return;
-        }
     };
     log(&format!(
         "SessionLauncher starting (interactive/self): pid={} session={} elevated={} account={}",
@@ -922,7 +923,10 @@ fn run_interactive(cfg: &RecordConfig, self_mode: bool, admin_flag: bool, positi
         return;
     }
     match spawn_as_self(&spec) {
-        Ok(pid) => log(&format!("Launched ELEVATED as the interactive user (self). PID={}", pid)),
+        Ok(pid) => log(&format!(
+            "Launched ELEVATED as the interactive user (self). PID={}",
+            pid
+        )),
         Err(e) => log(&format!("ERROR: {}", e)),
     }
     log("Done.");
@@ -998,29 +1002,57 @@ fn print_usage(system: bool) {
     out.push_str("  password mode   : SessionLauncher.exe /admin /task \"$(Arg0)\" [/debug]   (SYSTEM task)\n");
     out.push_str("  interactive mode: SessionLauncher.exe /self \"$(Arg0)\" [/debug]           (interactive task)\n\n");
     out.push_str("Notes:\n");
-    out.push_str("  * There is no fixed install directory: the exe may live anywhere, but its own\n");
-    out.push_str("    directory (the record directory) must be admin-only writable and must contain\n");
-    out.push_str("    record.ini next to the exe (also admin-only writable), otherwise it refuses to run.\n");
-    out.push_str("  * record.ini supplies the mode, the admin account, the helper task name and the game\n");
+    out.push_str(
+        "  * There is no fixed install directory: the exe may live anywhere, but its own\n",
+    );
+    out.push_str(
+        "    directory (the runtime directory) must be admin-only writable and must contain\n",
+    );
+    out.push_str(
+        "    record.ini next to the exe (also admin-only writable), otherwise it refuses to run.\n",
+    );
+    out.push_str(
+        "  * record.ini supplies the mode, the admin account, the helper task name and the game\n",
+    );
     out.push_str("    task name (never taken from command line arguments).\n");
-    out.push_str("  * /self (interactive mode): the record's single task runs SessionLauncher.exe as the\n");
-    out.push_str("    logged-on admin account with highest privileges and InteractiveToken; this process\n");
+    out.push_str(
+        "  * /self (interactive mode): the record's single task runs SessionLauncher.exe as the\n",
+    );
+    out.push_str(
+        "    logged-on admin account with highest privileges and InteractiveToken; this process\n",
+    );
     out.push_str("    then checks that its own token is elevated and belongs to record.ini's admin_account\n");
     out.push_str("    and launches the target directly with CreateProcess (inherits its elevated token).\n\n");
     out.push_str("  * password mode: /admin /task duplicates the token of the helper task's\n");
-    out.push_str("    LauncherHelper.exe, LoadUserProfile, patches the desktop ACL and starts the target.\n");
+    out.push_str(
+        "    LauncherHelper.exe, LoadUserProfile, patches the desktop ACL and starts the target.\n",
+    );
     out.push_str("  * The task's action arguments must end with  \"$(Arg0)\"  (quoted).\n");
     out.push_str("    SessionTrigger.exe (standard user) calls IRegisteredTask::Run(<payload>);\n");
-    out.push_str("    Task Scheduler substitutes it for $(Arg0), so the target arrives directly on this\n");
-    out.push_str("    command line. Its first field must be a path RELATIVE to the record's \"启动目标\"\n");
-    out.push_str("    directory (e.g. 原神.lnk); only existing .exe / .lnk files resolving inside that\n");
+    out.push_str(
+        "    Task Scheduler substitutes it for $(Arg0), so the target arrives directly on this\n",
+    );
+    out.push_str("    command line. Its first field must be a path RELATIVE to the named record\n");
+    out.push_str(
+        "    directory (e.g. 原神.lnk); only existing .exe / .lnk files resolving inside that\n",
+    );
     out.push_str("    folder are accepted.\n");
-    out.push_str("  * Shortcuts (.lnk) are resolved by this program itself (IShellLinkW). The resolved\n");
-    out.push_str("    .exe, its direct parent directory, the shortcut and its working directory must be\n");
-    out.push_str("    writable ONLY by SYSTEM / Administrators / TrustedInstaller — otherwise refused.\n");
-    out.push_str("  * $(Arg0) payload: \"<relative target>|<expanded exe>|<expanded workdir or empty>\".\n");
+    out.push_str(
+        "  * Shortcuts (.lnk) are resolved by this program itself (IShellLinkW). The resolved\n",
+    );
+    out.push_str(
+        "    .exe, its direct parent directory, the shortcut and its working directory must be\n",
+    );
+    out.push_str(
+        "    writable ONLY by SYSTEM / Administrators / TrustedInstaller — otherwise refused.\n",
+    );
+    out.push_str(
+        "  * $(Arg0) payload: \"<relative target>|<expanded exe>|<expanded workdir or empty>\".\n",
+    );
     out.push_str("    Environment variables are expanded by SessionTrigger.exe (as the standard user); this\n");
-    out.push_str("    program never expands them and rejects any '%' left in the received paths.\n\n");
+    out.push_str(
+        "    program never expands them and rejects any '%' left in the received paths.\n\n",
+    );
     out.push_str("Options:\n");
     out.push_str("  /debug            Append the log to session-launcher.log next to this exe.\n");
     let _ = write!(std::io::stdout(), "{}", out);

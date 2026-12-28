@@ -2,14 +2,9 @@
 //! add/remove our ACEs on task DACLs and window station / desktop DACLs.
 
 pub const TASK_RUN_MASK: u32 = 0x1200a9; // Read & Execute
-pub const TASK_FORBIDDEN_MASK: u32 = 0x116
-    | 0x40
-    | 0x10000
-    | 0x40000
-    | 0x80000
-    | 0x02000000
-    | 0x10000000
-    | 0x40000000;
+#[cfg(test)]
+pub const TASK_FORBIDDEN_MASK: u32 =
+    0x116 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x02000000 | 0x10000000 | 0x40000000;
 
 fn two_letter(code: &str) -> Option<u32> {
     Some(match code {
@@ -167,6 +162,30 @@ pub fn remove_sid_aces(sddl: &str, sids: &[String], mask: Option<u32>) -> (Strin
     (rebuild(&p.prefix, &kept), removed)
 }
 
+/// Accept only a complete, simple DACL with ordinary explicit allow entries.
+/// A partial parse must never be written back during recovery.
+pub fn without_stale_grants(sd: &str, remove: &[String]) -> Result<String, String> {
+    let p = parse(sd);
+    let entries: Vec<_> = p.aces.iter().collect();
+    if !matches!(p.prefix.as_str(), "D:" | "D:P" | "D:AI" | "D:PAI")
+        || p.aces.is_empty()
+        || rebuild(&p.prefix, &entries) != sd
+        || p.aces.iter().any(|a| {
+            a.fields.len() != 6
+                || a.typ() != "A"
+                || !a.fields[1].is_empty()
+                || a.sid().is_empty()
+                || a.raw[1..].contains('(')
+        })
+        || remove
+            .iter()
+            .any(|sid| sid_is_privileged(sid) || !sid.starts_with("S-1-5-21-"))
+    {
+        return Err("任务权限结构异常，已停止撤销，请先核对权限".into());
+    }
+    Ok(remove_sid_aces(sd, remove, None).0)
+}
+
 /// Remove stale desktop residue: S-1-5-4 (IU) and S-1-5-5-* (except `keep_logon`) whose mask
 /// equals `mask`.
 pub fn remove_desktop_residue(sddl: &str, mask: u32, keep_logon: &str) -> (String, usize) {
@@ -198,6 +217,7 @@ pub fn remove_desktop_residue(sddl: &str, mask: u32, keep_logon: &str) -> (Strin
 /// Set the run-only ACEs on a task DACL: remove `remove_sids`, then for every sid in
 /// `add_sids` drop any existing Allow ACE (including an old over-broad 0x1301bf one) and
 /// append exactly one `(A;;0x1200a9;;;SID)`. Returns new SDDL.
+#[cfg(test)]
 pub fn set_task_run_aces(sddl: &str, add_sids: &[String], remove_sids: &[String]) -> String {
     let (mut cur, _) = remove_sid_aces(sddl, remove_sids, None);
     for sid in add_sids {
@@ -210,6 +230,7 @@ pub fn set_task_run_aces(sddl: &str, add_sids: &[String], remove_sids: &[String]
 
 /// Check the task DACL is sane for the allowed users: every allowed SID has a run-only ACE
 /// (0x1200a9) and none of the allowed SIDs has write/delete bits. Returns human readable issues.
+#[cfg(test)]
 pub fn check_task_dacl(sddl: &str, allowed_sids: &[String]) -> Vec<String> {
     let mut issues = Vec::new();
     let p = parse(sddl);
@@ -228,7 +249,10 @@ pub fn check_task_dacl(sddl: &str, allowed_sids: &[String]) -> Vec<String> {
     for sid in allowed_sids {
         let mut found_ok = false;
         for a in &p.aces {
-            if a.typ().eq_ignore_ascii_case("A") && a.fields.len() >= 6 && a.sid().eq_ignore_ascii_case(sid) {
+            if a.typ().eq_ignore_ascii_case("A")
+                && a.fields.len() >= 6
+                && a.sid().eq_ignore_ascii_case(sid)
+            {
                 if a.mask() == Some(TASK_RUN_MASK) {
                     found_ok = true;
                 }
@@ -279,7 +303,10 @@ pub fn sddl_owner(sddl: &str) -> Option<String> {
 pub fn task_owner_issue(sddl: &str) -> Option<String> {
     match sddl_owner(sddl) {
         Some(o) if sid_is_privileged(&o) => None,
-        Some(o) => Some(format!("任务所有者不是 Administrators/SYSTEM（当前 {}）", o)),
+        Some(o) => Some(format!(
+            "任务所有者不是 Administrators/SYSTEM（当前 {}）",
+            o
+        )),
         None => Some("任务安全描述符缺少所有者信息".to_string()),
     }
 }
@@ -290,6 +317,7 @@ pub fn check_task_locked(sddl: &str, run_sids: &[String]) -> Vec<String> {
     let mut issues = Vec::new();
     let p = parse(sddl);
     let mut run_found: Vec<String> = Vec::new();
+    let (mut system, mut administrators) = (0, 0);
     for a in &p.aces {
         if !a.typ().eq_ignore_ascii_case("A") {
             issues.push(format!("任务 ACL 含非 Allow ACE: {}", a.raw));
@@ -297,16 +325,29 @@ pub fn check_task_locked(sddl: &str, run_sids: &[String]) -> Vec<String> {
         }
         let sid = a.sid();
         if sid_is_privileged(&sid) {
+            if a.mask() != Some(0x1f01ff) {
+                issues.push("任务管理权限不完整".into())
+            }
+            match sid.as_str() {
+                "SY" | "S-1-5-18" => system += 1,
+                "BA" | "S-1-5-32-544" => administrators += 1,
+                _ => issues.push("任务存在额外的管理权限项".into()),
+            }
             continue;
         }
         let is_run_sid = run_sids.iter().any(|s| s.eq_ignore_ascii_case(&sid));
         if is_run_sid && a.mask() == Some(TASK_RUN_MASK) {
             if !run_found.iter().any(|x| x.eq_ignore_ascii_case(&sid)) {
                 run_found.push(sid);
+            } else {
+                issues.push("重复运行权限".into())
             }
             continue;
         }
         issues.push(format!("任务 ACL 含意外 ACE: {}", a.raw));
+    }
+    if system != 1 || administrators != 1 {
+        issues.push("SYSTEM 或管理员权限项缺失或重复".into())
     }
     for sid in run_sids {
         if !found_ok(&run_found, sid) {
@@ -323,6 +364,25 @@ fn found_ok(list: &[String], sid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_subtracts_only_the_requested_grant() {
+        let user = "S-1-5-21-1-2-3-1010".to_owned();
+        let others = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;S-1-5-21-1-2-3-1011)";
+        let full = format!("{others}(A;;FRFX;;;{user})");
+        let removed = [user];
+        assert_eq!(without_stale_grants(&full, &removed).unwrap(), others);
+        assert_eq!(without_stale_grants(others, &removed).unwrap(), others);
+        assert!(without_stale_grants(&full, &["S-1-5-18".into()]).is_err());
+        for bad in [
+            "D:",
+            "D:(A;;FA;;;SY)trailing",
+            "D:(D;;FA;;;SY)",
+            "D:(A;ID;FA;;;BA)",
+        ] {
+            assert!(without_stale_grants(bad, &removed).is_err());
+        }
+    }
 
     #[test]
     fn decode_rights_variants() {
@@ -364,7 +424,7 @@ mod tests {
         let sddl = "D:(A;NP;0xf037f;;;S-1-5-5-0-210980949)(A;OICI;0x37f;;;S-1-5-21-1-2-3-1009)(A;OICI;0x37f;;;S-1-5-5-0-287731325)(A;OICI;0x37f;;;IU)";
         let (new, removed) = remove_desktop_residue(sddl, 0x37f, "S-1-5-5-0-210980949");
         assert_eq!(removed, 2);
-        assert!(!new.contains("0x287731325"));
+        assert!(!new.contains("S-1-5-5-0-287731325"));
         assert!(!new.contains(";IU)"));
         assert!(new.contains(";S-1-5-21-1-2-3-1009)"));
         assert!(new.contains("S-1-5-5-0-210980949"));
@@ -373,10 +433,8 @@ mod tests {
     #[test]
     fn locked_task_acl() {
         let sid = "S-1-5-21-1-2-3-1003".to_string();
-        let good = format!(
-            "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{})",
-            sid
-        );
+        let good = format!("O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{})", sid);
+        assert!(!check_task_locked("O:BAG:SYD:", &[]).is_empty());
         assert_eq!(sddl_owner(&good).as_deref(), Some("BA"));
         assert!(task_owner_issue(&good).is_none());
         assert!(check_task_locked(&good, &[sid.clone()]).is_empty());
@@ -387,7 +445,10 @@ mod tests {
         );
         assert!(!check_task_locked(&bad, &[sid.clone()]).is_empty());
         // owner is the user -> owner issue, DACL may still be fine
-        let user_owned = format!("O:S-1-5-21-1-2-3-1003G:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{})", sid);
+        let user_owned = format!(
+            "O:S-1-5-21-1-2-3-1003G:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{})",
+            sid
+        );
         assert!(task_owner_issue(&user_owned).is_some());
         assert!(check_task_locked(&user_owned, &[sid.clone()]).is_empty());
     }

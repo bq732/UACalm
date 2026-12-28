@@ -36,9 +36,19 @@ pub struct USER_INFO_1003 {
     pub password: LPWSTR,
 }
 
+#[repr(C)]
+pub struct LOCALGROUP_MEMBERS_INFO_0 {
+    pub sid: PSID,
+}
+
 #[link(name = "netapi32")]
 extern "system" {
-    pub fn NetUserAdd(servername: LPCWSTR, level: DWORD, buf: *const c_void, parm_err: *mut DWORD) -> DWORD;
+    pub fn NetUserAdd(
+        servername: LPCWSTR,
+        level: DWORD,
+        buf: *const c_void,
+        parm_err: *mut DWORD,
+    ) -> DWORD;
     pub fn NetUserDel(servername: LPCWSTR, username: LPCWSTR) -> DWORD;
     pub fn NetUserSetInfo(
         servername: LPCWSTR,
@@ -47,13 +57,18 @@ extern "system" {
         buf: *const c_void,
         parm_err: *mut DWORD,
     ) -> DWORD;
-    pub fn NetUserGetInfo(servername: LPCWSTR, username: LPCWSTR, level: DWORD, buf: *mut *mut u8) -> DWORD;
+    pub fn NetUserGetInfo(
+        servername: LPCWSTR,
+        username: LPCWSTR,
+        level: DWORD,
+        buf: *mut *mut u8,
+    ) -> DWORD;
     pub fn NetApiBufferFree(buf: *mut c_void) -> DWORD;
     pub fn NetLocalGroupAddMembers(
         servername: LPCWSTR,
         groupname: LPCWSTR,
         level: DWORD,
-        buf: *const c_void,
+        buf: *const LOCALGROUP_MEMBERS_INFO_0,
         totalentries: DWORD,
     ) -> DWORD;
 }
@@ -145,7 +160,6 @@ extern "system" {
         pv_data: *mut c_void,
         pcb_data: *mut u32,
     ) -> i32;
-    pub fn RegDeleteTreeW(hkey: isize, lp_sub_key: LPCWSTR) -> i32;
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +287,7 @@ pub fn lookup_account_sid(name: &str) -> Result<String, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        sid_to_string(sid.as_mut_ptr() as PSID).ok_or_else(|| "ConvertSidToString failed".to_string())
+        sid_to_string(sid.as_mut_ptr() as PSID)
+            .ok_or_else(|| "ConvertSidToString failed".to_string())
     }
 }

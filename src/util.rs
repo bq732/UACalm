@@ -2,7 +2,6 @@
 
 use crate::win::*;
 use std::ffi::c_void;
-use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -71,47 +70,126 @@ pub fn now_hms() -> String {
 // Logger
 // ---------------------------------------------------------------------------
 
-struct Logger {
-    debug: bool,
-    file: Mutex<Option<File>>,
-}
+static LOGGER: OnceLock<bool> = OnceLock::new();
+const MAX_LOG: u64 = 5 * 1024 * 1024;
+static LOCK: Mutex<()> = Mutex::new(());
 
-static LOGGER: OnceLock<Logger> = OnceLock::new();
-
-/// Enable logging. With `debug == true`, lines are also appended (never truncated —
-/// the self-relaunched SYSTEM process opens the same file) to `session-launcher.log`
-/// next to the executable.
 pub fn init_logger(debug: bool) {
-    let path = exe_dir().join("session-launcher.log");
-    let file = if debug {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()
-    } else {
-        None
-    };
-    let _ = LOGGER.set(Logger {
-        debug,
-        file: Mutex::new(file),
-    });
+    let _ = LOGGER.set(debug);
 }
 
-/// Print to stdout (errors ignored: a SYSTEM scheduled task may have no console)
-/// and, in debug mode, append to the log file next to the exe.
-pub fn log(msg: &str) {
-    let line = format!("[{}] {}", now_hms(), msg);
-    let _ = writeln!(std::io::stdout(), "{}", line);
-    if let Some(l) = LOGGER.get() {
-        if l.debug {
-            if let Ok(mut guard) = l.file.lock() {
-                if let Some(f) = guard.as_mut() {
-                    let _ = writeln!(f, "{}", line);
-                    let _ = f.flush();
-                }
-            }
+fn plain_log_file(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => m.is_file() && m.file_attributes() & 0x400 == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn append_at(p: &Path, line: &str, limit: u64) -> std::io::Result<()> {
+    if !plain_log_file(p) {
+        return Ok(());
+    }
+    if p.metadata()
+        .is_ok_and(|m| m.len() + line.len() as u64 + 1 > limit)
+    {
+        let old = p.with_extension("log.1");
+        let older = p.with_extension("log.2");
+        if !plain_log_file(&old) || !plain_log_file(&older) {
+            return Ok(());
         }
+        if old.try_exists()? {
+            std::fs::rename(&old, &older)?;
+        }
+        std::fs::rename(p, &old)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)?;
+    writeln!(f, "{}", line)
+}
+
+pub fn helper_event(start: bool) {
+    let event = if start { "helper.start" } else { "helper.exit" };
+    let _ = append_at(
+        &exe_dir().join("launcher-helper.log"),
+        &format!("[{}] {}", now_hms(), event),
+        MAX_LOG,
+    );
+}
+
+// Write only fixed event names. Raw messages may include paths, SIDs or arguments.
+fn audit_event(msg: &str, debug: bool) -> Option<&'static str> {
+    let key = if msg.starts_with("ERROR: rejected target") {
+        "target.rejected"
+    } else if msg.contains("pre-launch re-validation failed")
+        || msg.starts_with("Pre-launch re-validation failed")
+    {
+        "target.recheck.failed"
+    } else if msg.starts_with("ERROR: malformed") || msg.starts_with("ERROR: exactly one") {
+        "request.invalid"
+    } else if msg.starts_with("ERROR: No active") {
+        "session.unavailable"
+    } else if msg.starts_with("ERROR:") || msg.contains("failed") {
+        "operation.failed"
+    } else if msg.starts_with("WARN:") {
+        "operation.warning"
+    } else if msg.starts_with("Launched ELEVATED") {
+        "launch.success"
+    } else if msg.starts_with("SessionLauncher starting") {
+        "launch.request"
+    } else if debug && msg.starts_with("Shortcut") {
+        "shortcut.resolved"
+    } else if debug && msg.starts_with("Requested target") {
+        "target.checked"
+    } else if debug && msg.starts_with("Relaunched") {
+        "session.ready"
+    } else if debug && msg.starts_with("Launching program") {
+        "launch.begin"
+    } else if debug && msg == "Done." {
+        "launch.end"
+    } else {
+        return None;
+    };
+    Some(key)
+}
+pub fn log(msg: &str) {
+    let Some(&debug) = LOGGER.get() else { return };
+    let Some(key) = audit_event(msg, debug) else {
+        return;
+    };
+    let line = format!("[{}] {} pid={}", now_hms(), key, std::process::id());
+    if let Ok(_lock) = LOCK.lock() {
+        let _ = append_at(&exe_dir().join("session-launcher.log"), &line, MAX_LOG);
+    }
+}
+
+#[test]
+fn redaction_and_rotation() {
+    assert_eq!(audit_event("ERROR: secret", true), Some("operation.failed"));
+    assert_eq!(audit_event("Shortcut password", false), None);
+    assert_eq!(
+        audit_event("Shortcut password", true),
+        Some("shortcut.resolved")
+    );
+    let p = std::env::temp_dir().join(format!("rot-test-{}.log", std::process::id()));
+    for i in 1..=5 {
+        append_at(&p, &i.to_string(), 2).unwrap()
+    }
+    for (i, f) in [
+        p.clone(),
+        p.with_extension("log.1"),
+        p.with_extension("log.2"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            std::fs::read_to_string(f).unwrap().trim(),
+            (5 - i).to_string()
+        );
+        std::fs::remove_file(f).unwrap();
     }
 }
 
@@ -326,13 +404,7 @@ impl AccountName {
 pub fn token_user_sid_bytes(token: HANDLE) -> Option<Vec<u8>> {
     unsafe {
         let mut len = 0u32;
-        GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-        );
+        GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut len);
         if len == 0 {
             return None;
         }
@@ -474,56 +546,75 @@ pub fn token_logon_sid_string(token: HANDLE) -> Option<String> {
 // Record directory (no fixed location), target validation
 // ---------------------------------------------------------------------------
 //
-// There is deliberately NO hard-coded install directory. Whatever directory the running
-// executable sits in is treated as the record directory; it only has to be admin-only
-// writable (verified below). A standard user cannot swap the directory for its own copy
-// because a replacement they create would be owned by them, which fails that check.
-
-/// Directory of the current record = directory of the running executable.
-pub fn record_dir() -> PathBuf {
-    exe_dir()
-}
-
-/// `启动目标` directory of the current record.
-pub fn record_target_dir() -> PathBuf {
-    exe_dir().join("启动目标")
-}
-
-/// Startup gate + record config loader. Returns the record configuration (`record.ini`)
-/// that the runtime executables use for the admin account / task names.
-///
-/// Rules:
-///   * the executable's own directory must be admin-only writable (owner trusted, no
-///     write-like ACE for anyone else) — otherwise it refuses to run;
-///   * `record.ini` must exist in that directory, be admin-only writable itself, and be
-///     complete. There is no fallback for a missing config.
-pub fn ensure_record_dir() -> Result<crate::record::RecordConfig, String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("cannot resolve current exe: {}", e))?;
-    let exe_c = std::fs::canonicalize(&exe)
-        .map_err(|e| format!("cannot canonicalize '{}': {}", exe.display(), e))?;
-    let parent = exe_c
-        .parent()
-        .ok_or_else(|| "current exe has no parent directory".to_string())?
-        .to_path_buf();
-
-    // Defence in depth: if the directory itself were writable by a standard user, replacing
-    // these executables / record.ini would be an immediate escalation.
-    verify_admin_only_dir(&parent)
-        .map_err(|e| format!("refusing to run: program directory is not admin-only writable: {}", e))?;
-
-    let rec_path = parent.join(crate::record::RECORD_FILE);
-    if !rec_path.is_file() {
+// Task and shortcut paths stay stable when the user renames a record.
+fn plain_entry(path: &Path, directory: bool) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if md.file_attributes() & 0x400 != 0
+        || (if directory {
+            !md.is_dir()
+        } else {
+            !md.is_file()
+        })
+    {
         return Err(format!(
-            "refusing to run: '{}' is missing in '{}' (run the manager to create the record)",
-            crate::record::RECORD_FILE,
-            parent.display()
+            "Unexpected file type or reparse point: {}",
+            path.display()
         ));
     }
-    verify_admin_only_file(&rec_path).map_err(|e| {
-        format!("refusing to run: record config is not admin-only writable: {}", e)
-    })?;
-    crate::record::RecordConfig::load(&rec_path)
+    if directory {
+        verify_admin_only_dir(path)
+    } else {
+        verify_admin_only_file(path)
+    }
+}
+
+fn load_bound_record(runtime: &Path) -> Result<(PathBuf, crate::record::RecordConfig), String> {
+    use crate::record::{name_error, RecordConfig, RECORD_FILE};
+    let id = runtime
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid runtime id")?;
+    let base = runtime
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
+        })
+        .ok_or("Invalid runtime directory")?;
+    let install = base.parent().ok_or("Missing installation directory")?;
+    let records = install.join("records");
+    for dir in [install, base, runtime, &records] {
+        plain_entry(dir, true)?
+    }
+    let ini = runtime.join(RECORD_FILE);
+    plain_entry(&ini, false)?;
+    let config = RecordConfig::load(&ini)?;
+    if config.id != id {
+        return Err("Record id does not match runtime directory".into());
+    }
+    if let Some(reason) = name_error(&config.name) {
+        return Err(reason.into());
+    }
+    let dir = records.join(&config.name);
+    plain_entry(&dir, true)?;
+    Ok((dir, config))
+}
+
+fn current_record() -> Result<(PathBuf, crate::record::RecordConfig), String> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    load_bound_record(exe.parent().ok_or("Missing runtime directory")?)
+}
+
+pub fn ensure_record_dir() -> Result<crate::record::RecordConfig, String> {
+    current_record().map(|(_, cfg)| cfg)
+}
+
+// Recheck the binding before lookup. Never use an old name after it has been reused.
+fn record_target_dir() -> Result<PathBuf, String> {
+    current_record().map(|(dir, _)| dir)
 }
 
 /// Strip the `\\?\` verbatim prefix added by canonicalize() for display / CreateProcess.
@@ -546,7 +637,8 @@ pub fn check_rel_lexical(rel: &str) -> Result<&str, String> {
     }
     if t.contains(':') {
         return Err(
-            "drive letters / ':' are not allowed — pass a path relative to 启动目标".to_string(),
+            "drive letters / ':' are not allowed — pass a path relative to record folder"
+                .to_string(),
         );
     }
     if t.chars().any(|c| (c as u32) < 0x20 || c == '"') {
@@ -575,24 +667,24 @@ fn is_inside(base: &Path, child: &Path) -> bool {
     c.len() > b.len() && b.iter().zip(c.iter()).all(|(x, y)| x == y)
 }
 
-/// Validate `rel` (relative to this record's `启动目标`) and resolve it to a real, existing file
+/// Validate `rel` (relative to this record's directory) and resolve it to a real, existing file
 /// that canonically stays inside that folder and is a `.exe` or `.lnk`.
 /// Returns (canonical path, trimmed relative path as supplied).
 pub fn resolve_target(rel: &str) -> Result<(PathBuf, String), String> {
     let rel = check_rel_lexical(rel)?;
-    let tdir = record_target_dir();
+    let tdir = record_target_dir()?;
     let tdir_s = display_path(&tdir);
     let base =
         std::fs::canonicalize(&tdir).map_err(|e| format!("cannot access '{}': {}", tdir_s, e))?;
     verify_admin_only_dir(&base).map_err(|e| {
         format!(
-            "启动目标 directory rejected (must be admin-only writable): {}",
+            "Record directory rejected (must be admin-only writable): {}",
             e
         )
     })?;
     let candidate = base.join(rel);
     let canon = std::fs::canonicalize(&candidate)
-        .map_err(|e| format!("'{}' not found under 启动目标: {}", rel, e))?;
+        .map_err(|e| format!("'{}' not found under record folder: {}", rel, e))?;
     if !is_inside(&base, &canon) {
         return Err(format!(
             "'{}' resolves outside '{}' (links/junctions are not allowed)",
@@ -616,10 +708,16 @@ pub fn resolve_target(rel: &str) -> Result<(PathBuf, String), String> {
     Ok((canon, rel.to_string()))
 }
 
-/// Relative paths of all `.exe` / `.lnk` files under 启动目标 (for the trigger's usage text).
+/// Relative paths of all `.exe` / `.lnk` files under record folder (for the trigger's usage text).
 pub fn list_targets() -> Vec<String> {
+    record_target_dir()
+        .map(|p| list_targets_in(&p))
+        .unwrap_or_default()
+}
+
+pub fn list_targets_in(base: &Path) -> Vec<String> {
     fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-        if depth > 3 {
+        if depth > 96 {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -629,7 +727,12 @@ pub fn list_targets() -> Vec<String> {
             let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                walk(base, &p, depth + 1, out);
+                use std::os::windows::fs::MetadataExt;
+                if e.metadata()
+                    .is_ok_and(|md| md.file_attributes() & 0x400 == 0)
+                {
+                    walk(base, &p, depth + 1, out);
+                }
             } else if ft.is_file() {
                 let ext = p
                     .extension()
@@ -643,7 +746,6 @@ pub fn list_targets() -> Vec<String> {
             }
         }
     }
-    let base = record_target_dir();
     let mut out = Vec::new();
     walk(&base, &base, 0, &mut out);
     out.sort();
@@ -684,7 +786,10 @@ pub fn run_scheduled_task(task_name: &str) -> Result<(), String> {
         )
     };
     if ok == 0 {
-        return Err(format!("cannot start schtasks.exe: {}", last_error_string()));
+        return Err(format!(
+            "cannot start schtasks.exe: {}",
+            last_error_string()
+        ));
     }
 
     let wait = unsafe { WaitForSingleObject(pi.hProcess, 15_000) };
@@ -725,10 +830,7 @@ pub struct LaunchSpec {
 
 fn is_local_absolute(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 /// Expand `%VAR%` using the CURRENT process environment. SessionTrigger runs as the standard
 /// user PR, so PR's system + user variables are used. SessionLauncher never calls this.
@@ -814,7 +916,7 @@ pub fn template_matches(raw: &str, expanded: &str) -> bool {
     true
 }
 
-/// Trigger-side preparation: resolve `target` (`.exe` or `.lnk` under 启动目标), expand
+/// Trigger-side preparation: resolve `target` (`.exe` or `.lnk` under record folder), expand
 /// environment variables inside the shortcut with the CURRENT user's environment (PR),
 /// and run the ACL trust checks. Returns what SessionTrigger hands to the task:
 /// Arg0 = relative target, Arg1 = expanded program path, Arg2 = expanded working directory
@@ -832,7 +934,7 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
         let exe_wide: Vec<u16> = exe_s.encode_utf16().collect();
         let cmdline = join_args(&[exe_wide]);
         log(&format!(
-            "Program in 启动目标 passed admin-only check: {}",
+            "Program in record folder passed admin-only check: {}",
             exe_s
         ));
         return Ok(LaunchSpec {
@@ -843,8 +945,12 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
     }
 
     // ---- .lnk ---------------------------------------------------------------
-    verify_admin_only_file(target)
-        .map_err(|e| format!("shortcut rejected (启动目标 must be admin-only writable): {}", e))?;
+    verify_admin_only_file(target).map_err(|e| {
+        format!(
+            "shortcut rejected (record folder must be admin-only writable): {}",
+            e
+        )
+    })?;
     let lnk_s = display_path(target);
     let sc = crate::com::resolve_shortcut(&lnk_s)
         .map_err(|e| format!("cannot resolve shortcut '{}': {}", lnk_s, e))?;
@@ -962,7 +1068,7 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
 }
 
 /// Launcher-side validation of what SessionTrigger passed through `$(Arg0)`:
-///   target  : the `.exe` / `.lnk` inside 启动目标 (Arg0's relative part)
+///   target  : the `.exe` / `.lnk` inside record folder (Arg0's relative part)
 ///   exe_abs : program path, ALREADY expanded by SessionTrigger
 ///   wd_abs  : working directory, ALREADY expanded by SessionTrigger (empty = none)
 ///
@@ -1019,12 +1125,14 @@ pub fn build_launch_from_request(
             ));
         }
         if !wd_abs.is_empty() {
-            return Err("unexpected working directory argument for a plain .exe target".to_string());
+            return Err(
+                "unexpected working directory argument for a plain .exe target".to_string(),
+            );
         }
         let exe_wide: Vec<u16> = tc_s.encode_utf16().collect();
         let cmdline = join_args(&[exe_wide]);
         log(&format!(
-            "Program in 启动目标 passed admin-only check: {}",
+            "Program in record folder passed admin-only check: {}",
             tc_s
         ));
         return Ok(LaunchSpec {
@@ -1035,8 +1143,12 @@ pub fn build_launch_from_request(
     }
 
     // ---- .lnk ---------------------------------------------------------------
-    verify_admin_only_file(target)
-        .map_err(|e| format!("shortcut rejected (启动目标 must be admin-only writable): {}", e))?;
+    verify_admin_only_file(target).map_err(|e| {
+        format!(
+            "shortcut rejected (record folder must be admin-only writable): {}",
+            e
+        )
+    })?;
     let lnk_s = display_path(target);
     let sc = crate::com::resolve_shortcut(&lnk_s)
         .map_err(|e| format!("cannot resolve shortcut '{}': {}", lnk_s, e))?;
@@ -1056,10 +1168,7 @@ pub fn build_launch_from_request(
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if ext_e != "exe" {
-        return Err(format!(
-            "program path '{}' is not an .exe program",
-            exe_abs
-        ));
+        return Err(format!("program path '{}' is not an .exe program", exe_abs));
     }
     let ec = std::fs::canonicalize(&ep)
         .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
@@ -1134,10 +1243,7 @@ pub fn build_launch_from_request(
         let wc = std::fs::canonicalize(PathBuf::from(wd_abs))
             .map_err(|e| format!("working directory '{}' not accessible: {}", wd_abs, e))?;
         if !wc.is_dir() {
-            return Err(format!(
-                "working directory '{}' is not a directory",
-                wd_abs
-            ));
+            return Err(format!("working directory '{}' is not a directory", wd_abs));
         }
         let wc_s = display_path(&wc);
         if raw_w.contains('%') {
@@ -1212,6 +1318,67 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "uses a dedicated admin-owned Windows Sandbox fixture"]
+    fn named_record_runtime_binding() {
+        use std::fs;
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(root.starts_with(r"C:\Program Files"));
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("LoginQa"));
+        let fixture = root.join("binding-test");
+        fs::create_dir(&fixture).unwrap();
+        let runtime = fixture.join("runtime").join("r100");
+        fs::create_dir_all(&runtime).unwrap();
+        let named = fixture.join("records").join("示例 A");
+        fs::create_dir_all(&named).unwrap();
+        let ini = runtime.join(crate::record::RECORD_FILE);
+        let write = |id: &str, name: &str| {
+            fs::write(&ini,format!("id={id}\nname={name}\nmode=interactive\nadmin_account=sample\ngame_task=sample\n")).unwrap();
+        };
+        write("r100", "示例 A");
+        assert_eq!(load_bound_record(&runtime).unwrap().0, named);
+        assert!(list_targets_in(&named).is_empty());
+        let nested = Path::new(r"1\2\3\4\5");
+        fs::create_dir_all(named.join(nested)).unwrap();
+        fs::write(named.join("a.exe"), b"fixture").unwrap();
+        fs::write(named.join(nested).join("b.lnk"), b"fixture").unwrap();
+        let moved = fixture.join("records").join("新名称");
+        fs::rename(&named, &moved).unwrap();
+        assert!(load_bound_record(&runtime).is_err());
+        for (id, name) in [
+            ("r101", "新名称"),
+            ("r100", ".."),
+            ("r100", r"..\runtime"),
+            ("r100", "NUL.dll"),
+        ] {
+            write(id, name);
+            assert!(load_bound_record(&runtime).is_err());
+        }
+        write("r100", "新名称");
+        let dir = load_bound_record(&runtime).unwrap().0;
+        assert_eq!(dir, moved);
+        assert_eq!(list_targets_in(&dir), [r"1\2\3\4\5\b.lnk", "a.exe"]);
+        fs::remove_file(moved.join("a.exe")).unwrap();
+        fs::remove_file(moved.join(nested).join("b.lnk")).unwrap();
+        fs::remove_file(ini).unwrap();
+        for sub in nested.ancestors() {
+            fs::remove_dir(moved.join(sub)).unwrap();
+        }
+        fs::remove_dir(moved.parent().unwrap()).unwrap();
+        fs::remove_dir(&runtime).unwrap();
+        fs::remove_dir(runtime.parent().unwrap()).unwrap();
+        fs::remove_dir(fixture).unwrap();
+    }
+
+    #[test]
     fn lexical_rules() {
         assert!(check_rel_lexical(r"原神.lnk").is_ok());
         assert!(check_rel_lexical(r"工具\notepad.exe").is_ok());
@@ -1233,8 +1400,14 @@ mod tests {
     #[test]
     fn template_matching() {
         // no variables -> exact match
-        assert!(template_matches(r"D:\Games\A\app.exe", r"d:\games\a\app.exe"));
-        assert!(!template_matches(r"D:\Games\A\app.exe", r"D:\Games\B\app.exe"));
+        assert!(template_matches(
+            r"D:\Games\A\app.exe",
+            r"d:\games\a\app.exe"
+        ));
+        assert!(!template_matches(
+            r"D:\Games\A\app.exe",
+            r"D:\Games\B\app.exe"
+        ));
         // variable at the start
         assert!(template_matches(
             r"%SystemRoot%\System32\cmd.exe",
@@ -1258,8 +1431,14 @@ mod tests {
             r"E:\Apps\My App\bin\app.exe"
         ));
         // variable at the end
-        assert!(template_matches(r"%APPHOME%\LauncherCore.exe", r"D:\Tools\LauncherCore.exe"));
-        assert!(!template_matches(r"%APPHOME%\LauncherCore.exe", r"D:\Tools\Other.exe"));
+        assert!(template_matches(
+            r"%APPHOME%\LauncherCore.exe",
+            r"D:\Tools\LauncherCore.exe"
+        ));
+        assert!(!template_matches(
+            r"%APPHOME%\LauncherCore.exe",
+            r"D:\Tools\Other.exe"
+        ));
         // two variables
         assert!(template_matches(
             r"%SystemDrive%\%DIRNAME%\tool.exe",
@@ -1272,15 +1451,15 @@ mod tests {
 // Trusted-path verification (ACL based)
 // ---------------------------------------------------------------------------
 //
-// Threat: 启动目标 is admin-only, but a .lnk may point to a program living in a
+// Threat: record folder is admin-only, but a .lnk may point to a program living in a
 // directory the standard user can write (e.g. D:/... inherits Authenticated Users:(M)).
 // An attacker running as PR could replace that program and trigger an elevated launch.
 // Rule: the program file AND its direct parent directory must be owned by
 // SYSTEM / Administrators / TrustedInstaller and grant no write-like rights to anyone else.
 
 const TRUSTED_SIDS: &[&str] = &[
-    "S-1-5-18",                                                        // NT AUTHORITY\SYSTEM
-    "S-1-5-32-544",                                                    // BUILTIN\Administrators
+    "S-1-5-18",                                                       // NT AUTHORITY\SYSTEM
+    "S-1-5-32-544",                                                   // BUILTIN\Administrators
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // TrustedInstaller
 ];
 
@@ -1501,7 +1680,8 @@ pub fn revalidate_spec(spec: &LaunchSpec) -> Result<(), String> {
         if !wc.is_dir() {
             return Err(format!("working directory '{}' is not a directory", wd));
         }
-        verify_admin_only_dir(&wc).map_err(|e| format!("working directory no longer trusted: {}", e))?;
+        verify_admin_only_dir(&wc)
+            .map_err(|e| format!("working directory no longer trusted: {}", e))?;
     }
     Ok(())
 }

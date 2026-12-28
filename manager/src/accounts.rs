@@ -11,6 +11,9 @@ const UF_ACCOUNTDISABLE: u32 = 0x0002;
 
 const NERR_SUCCESS: u32 = 0;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
+const ERROR_NO_SUCH_MEMBER: u32 = 1387;
+const LG_INCLUDE_INDIRECT: u32 = 1;
 
 #[link(name = "netapi32")]
 extern "system" {
@@ -51,7 +54,10 @@ pub fn is_microsoft_account(name: &str) -> Result<bool, String> {
         let mut buf: *mut u8 = std::ptr::null_mut();
         let rc = NetUserGetInfo(std::ptr::null(), w.as_ptr(), 24, &mut buf);
         if rc != NERR_SUCCESS {
-            return Err(format!("NetUserGetInfo(level 24, '{}') failed: code {}", name, rc));
+            return Err(format!(
+                "NetUserGetInfo(level 24, '{}') failed: code {}",
+                name, rc
+            ));
         }
         let internet_identity = if buf.is_null() {
             false
@@ -63,7 +69,7 @@ pub fn is_microsoft_account(name: &str) -> Result<bool, String> {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct DenyRights {
     pub interactive: bool,
     pub network: bool,
@@ -74,7 +80,9 @@ pub struct DenyRights {
 const DENY_RIGHTS: [(&str, fn(&DenyRights) -> bool); 4] = [
     ("SeDenyInteractiveLogonRight", |d| d.interactive),
     ("SeDenyNetworkLogonRight", |d| d.network),
-    ("SeDenyRemoteInteractiveLogonRight", |d| d.remote_interactive),
+    ("SeDenyRemoteInteractiveLogonRight", |d| {
+        d.remote_interactive
+    }),
     ("SeDenyServiceLogonRight", |d| d.service),
 ];
 
@@ -115,8 +123,43 @@ pub fn administrators_group_name() -> Option<String> {
     }
 }
 
-fn last_err() -> String {
-    std::io::Error::last_os_error().to_string()
+fn in_local_group(name: &str, group: &str, include_indirect: bool) -> Result<bool, String> {
+    let wname = wide(name);
+    let mut groups = std::ptr::null_mut();
+    let (mut read, mut total) = (0, 0);
+    unsafe {
+        let rc = NetUserGetLocalGroups(
+            std::ptr::null(),
+            wname.as_ptr(),
+            0,
+            if include_indirect {
+                LG_INCLUDE_INDIRECT
+            } else {
+                0
+            },
+            &mut groups,
+            u32::MAX,
+            &mut read,
+            &mut total,
+        );
+        let result = if rc != NERR_SUCCESS {
+            Err(format!(
+                "无法核对「{name}」的本地组成员身份（NetUserGetLocalGroups 错误 {rc}）。"
+            ))
+        } else if read != 0 && groups.is_null() {
+            Err("Windows 未返回本地组列表，无法确认成员身份。".into())
+        } else {
+            Ok((0..read as usize).any(|index| {
+                let item = &*groups.cast::<LOCALGROUP_USERS_INFO_0>().add(index);
+                !item.name.is_null()
+                    && session_launcher::util::from_wide_ptr(item.name).eq_ignore_ascii_case(group)
+            }))
+        };
+        if !groups.is_null() {
+            NetApiBufferFree(groups.cast());
+        }
+        result
+    }
 }
 
 /// `(exists, enabled, is_admin)`
@@ -126,51 +169,22 @@ pub fn query(name: &str) -> Result<(bool, bool, bool), String> {
         let mut buf: *mut u8 = std::ptr::null_mut();
         let rc = NetUserGetInfo(std::ptr::null(), wname.as_ptr(), 1, &mut buf);
         if rc != NERR_SUCCESS {
-            if rc == 2221 { /* NERR_UserNotFound */
+            if rc == 2221 {
+                /* NERR_UserNotFound */
                 return Ok((false, false, false));
             }
             return Err(format!("NetUserGetInfo('{}') failed: {}", name, rc));
         }
-        let flags = if buf.is_null() { 0 } else { (*(buf as *const USER_INFO_1)).flags };
+        let flags = if buf.is_null() {
+            0
+        } else {
+            (*(buf as *const USER_INFO_1)).flags
+        };
         NetApiBufferFree(buf as *mut c_void);
         let enabled = flags & UF_ACCOUNTDISABLE == 0;
 
-        // Local group membership
-        let mut groups: *mut u8 = std::ptr::null_mut();
-        let mut read = 0u32;
-        let mut total = 0u32;
-        let mut is_admin = false;
-        let rc2 = NetUserGetLocalGroups(
-            std::ptr::null(),
-            wname.as_ptr(),
-            0,
-            1, // LG_INCLUDE_INDIRECT
-            &mut groups,
-            0xFFFF_FFFF,
-            &mut read,
-            &mut total,
-        );
-        if rc2 == NERR_SUCCESS || rc2 == ERROR_MORE_DATA {
-            if !groups.is_null() {
-                let admin_group = administrators_group_name();
-                for i in 0..read as usize {
-                    let item = &*(groups as *const LOCALGROUP_USERS_INFO_0).add(i);
-                    if !item.name.is_null() {
-                        let g = session_launcher::util::from_wide_ptr(item.name);
-                        if g.eq_ignore_ascii_case("Administrators")
-                            || g == "管理员"
-                            || admin_group
-                                .as_deref()
-                                .map(|a| g.eq_ignore_ascii_case(a))
-                                .unwrap_or(false)
-                        {
-                            is_admin = true;
-                        }
-                    }
-                }
-                NetApiBufferFree(groups as *mut c_void);
-            }
-        }
+        let group = administrators_group_name().ok_or("无法确认本机内置管理员组的名称。")?;
+        let is_admin = in_local_group(name, &group, true)?;
         Ok((true, enabled, is_admin))
     }
 }
@@ -182,14 +196,19 @@ pub fn microsoft_principal(name: &str) -> Result<Option<String>, String> {
         let mut buf: *mut u8 = std::ptr::null_mut();
         let rc = NetUserGetInfo(std::ptr::null(), w.as_ptr(), 24, &mut buf);
         if rc != NERR_SUCCESS {
-            return Err(format!("NetUserGetInfo(level 24, '{}') failed: code {}", name, rc));
+            return Err(format!(
+                "NetUserGetInfo(level 24, '{}') failed: code {}",
+                name, rc
+            ));
         }
         let out = if buf.is_null() {
             None
         } else {
             let info = &*(buf as *const USER_INFO_24);
             if info.internet_identity != 0 && !info.internet_principal_name.is_null() {
-                Some(session_launcher::util::from_wide_ptr(info.internet_principal_name))
+                Some(session_launcher::util::from_wide_ptr(
+                    info.internet_principal_name,
+                ))
             } else {
                 None
             }
@@ -199,15 +218,126 @@ pub fn microsoft_principal(name: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Resolve local SAM accounts without searching a same-named domain account.
+pub fn local_sid(name: &str) -> Result<String, String> {
+    #[repr(C)]
+    struct UserInfo23 {
+        name: LPWSTR,
+        full: LPWSTR,
+        comment: LPWSTR,
+        flags: u32,
+        sid: PSID,
+    }
+    let mut p = std::ptr::null_mut();
+    let code = unsafe { NetUserGetInfo(std::ptr::null(), wide(name).as_ptr(), 23, &mut p) };
+    if code != 0 || p.is_null() {
+        return Err(format!("本地账户 {} 查询失败 ({})", name, code));
+    }
+    let sid = unsafe { (*(p as *const UserInfo23)).sid };
+    let value = if sid.is_null() {
+        None
+    } else {
+        sid_to_string(sid)
+    };
+    unsafe { NetApiBufferFree(p as *mut c_void) };
+    value.ok_or_else(|| format!("无法确认账户 {} 的 SID", name))
+}
+
 pub fn account_sid(name: &str) -> Result<String, String> {
     lookup_account_sid(name)
+}
+
+/// Never use a partial picker list to decide that a user profile is orphaned.
+pub fn local_user_names(normal_only: bool) -> Result<Vec<String>, String> {
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetUserEnum(
+            server: LPCWSTR,
+            level: DWORD,
+            filter: DWORD,
+            buf: *mut *mut u8,
+            limit: DWORD,
+            read: *mut DWORD,
+            total: *mut DWORD,
+            resume: *mut DWORD,
+        ) -> DWORD;
+    }
+    #[repr(C)]
+    struct UserInfo0 {
+        name: LPCWSTR,
+    }
+    let mut names = Vec::new();
+    let mut resume = 0;
+    loop {
+        let previous = resume;
+        let mut buf = std::ptr::null_mut();
+        let (mut read, mut total) = (0, 0);
+        let rc = unsafe {
+            NetUserEnum(
+                std::ptr::null(),
+                0,
+                if normal_only { 2 } else { 0 },
+                &mut buf,
+                u32::MAX,
+                &mut read,
+                &mut total,
+                &mut resume,
+            )
+        };
+        let mut incomplete = buf.is_null() && read != 0;
+        if !buf.is_null() {
+            if matches!(rc, NERR_SUCCESS | ERROR_MORE_DATA) {
+                for i in 0..read as usize {
+                    let item = unsafe { &*buf.cast::<UserInfo0>().add(i) };
+                    if item.name.is_null() {
+                        incomplete = true;
+                        break;
+                    }
+                    names.push(session_launcher::util::from_wide_ptr(item.name));
+                }
+            }
+            unsafe { NetApiBufferFree(buf.cast()) };
+        }
+        if incomplete || (rc == ERROR_MORE_DATA && (read == 0 || previous == resume)) {
+            return Err("本机账户列表不完整，已停止操作".into());
+        }
+        match rc {
+            NERR_SUCCESS => return Ok(names),
+            ERROR_MORE_DATA => continue,
+            _ => return Err(format!("本机账户枚举失败 ({rc})")),
+        }
+    }
+}
+
+/// A lookup by the old name alone misses renamed accounts. Also require a
+/// matching local machine SID prefix before accepting a missing account.
+pub fn confirm_local_sid_absent(sid: &str) -> Result<(), String> {
+    let (prefix, rid) = sid.rsplit_once('-').ok_or("无效账户 SID")?;
+    if !prefix.starts_with("S-1-5-21-") || !rid.parse::<u32>().is_ok_and(|id| id.to_string() == rid)
+    {
+        return Err("无法确认本机用户 SID".into());
+    }
+    let mut local = false;
+    for name in local_user_names(false)? {
+        let current = local_sid(&name)?;
+        if current == sid {
+            return Err(format!(
+                "原 SID 仍属于本机账户「{name}」，可能已改名。请先核实，未删除用户资料"
+            ));
+        }
+        local |= current.rsplit_once('-').is_some_and(|(p, _)| p == prefix);
+    }
+    if !local {
+        return Err("无法确认原 SID 属于本机，已停止清理".into());
+    }
+    Ok(())
 }
 
 /// Create a local user with password-never-expires / cannot-change-password flags.
 pub fn create(name: &str, password: &str) -> Result<(), String> {
     unsafe {
         let wname = wide(name);
-        let wpass = wide(password);
+        let wpass = zeroize::Zeroizing::new(wide(password));
         let wcomment = wide("SessionLauncher dedicated admin (managed by ElevatorManager)");
         let info = USER_INFO_1 {
             name: wname.as_ptr() as LPWSTR,
@@ -220,9 +350,21 @@ pub fn create(name: &str, password: &str) -> Result<(), String> {
             script_path: std::ptr::null_mut(),
         };
         let mut err: DWORD = 0;
-        let rc = NetUserAdd(std::ptr::null(), 1, &info as *const USER_INFO_1 as *const c_void, &mut err);
+        let rc = NetUserAdd(
+            std::ptr::null(),
+            1,
+            &info as *const USER_INFO_1 as *const c_void,
+            &mut err,
+        );
         if rc != NERR_SUCCESS {
-            return Err(format!("NetUserAdd('{}') failed: code {} (parm_err {})", name, rc, err));
+            let detail = match rc {
+                2202 => "账户名无效。请检查长度、特殊字符及结尾的句点。".to_owned(),
+                2224 => "同名账户已存在，请换一个专用账户名。".to_owned(),
+                _ => session_launcher::util::win32_error_string(rc),
+            };
+            return Err(format!(
+                "无法创建本地账户「{name}」。{detail}（NetUserAdd 错误 {rc}，参数 {err}）"
+            ));
         }
         Ok(())
     }
@@ -242,8 +384,10 @@ pub fn delete(name: &str) -> Result<(), String> {
 pub fn set_password(name: &str, password: &str) -> Result<(), String> {
     unsafe {
         let wname = wide(name);
-        let wpass = wide(password);
-        let info = USER_INFO_1003 { password: wpass.as_ptr() as LPWSTR };
+        let wpass = zeroize::Zeroizing::new(wide(password));
+        let info = USER_INFO_1003 {
+            password: wpass.as_ptr() as LPWSTR,
+        };
         let mut err: DWORD = 0;
         let rc = NetUserSetInfo(
             std::ptr::null(),
@@ -253,29 +397,44 @@ pub fn set_password(name: &str, password: &str) -> Result<(), String> {
             &mut err,
         );
         if rc != NERR_SUCCESS {
-            return Err(format!("NetUserSetInfo('{}', password) failed: code {} (parm_err {})", name, rc, err));
+            return Err(format!(
+                "NetUserSetInfo('{}', password) failed: code {} (parm_err {})",
+                name, rc, err
+            ));
         }
         Ok(())
     }
 }
 
-pub fn add_to_administrators(name: &str) -> Result<(), String> {
-    let sid_str = account_sid(name)?;
-    let sid = string_to_sid_bytes(&sid_str)?;
-    unsafe {
-        let wgroup = wide("Administrators");
-        let sid_ptr = sid.as_ptr() as PSID;
-        let arr: [PSID; 1] = [sid_ptr];
-        let rc = NetLocalGroupAddMembers(
-            std::ptr::null(),
-            wgroup.as_ptr(),
-            3,
-            arr.as_ptr() as *const c_void,
-            1,
-        );
-        if rc != NERR_SUCCESS && rc != 1378 /* ERROR_ALIAS_EXISTS */ {
-            return Err(format!("NetLocalGroupAddMembers(Administrators, '{}') failed: code {}", name, rc));
-        }
+pub fn add_to_administrators(name: &str, expected_sid: &str) -> Result<(), String> {
+    let group = administrators_group_name().ok_or("无法确认本机内置管理员组的名称。")?;
+    add_local_member(name, expected_sid, &group)
+}
+
+fn add_local_member(name: &str, expected_sid: &str, group: &str) -> Result<(), String> {
+    if local_sid(name)? != expected_sid {
+        return Err(format!("账户「{name}」的 SID 已变化，已停止修改本地组。"));
+    }
+    // Level 0 consumes LOCALGROUP_MEMBERS_INFO_0 (binary SID). Level 3
+    // would interpret the same pointer as a UTF-16 account name.
+    let sid = string_to_sid_bytes(expected_sid)?;
+    let member = LOCALGROUP_MEMBERS_INFO_0 {
+        sid: sid.as_ptr() as PSID,
+    };
+    let rc =
+        unsafe { NetLocalGroupAddMembers(std::ptr::null(), wide(group).as_ptr(), 0, &member, 1) };
+    if !matches!(rc, NERR_SUCCESS | ERROR_MEMBER_IN_ALIAS) {
+        let cause = match rc {
+            ERROR_NO_SUCH_MEMBER => "Windows 无法识别该成员。请核对本地账户是否仍存在。".into(),
+            _ => session_launcher::util::win32_error_string(rc),
+        };
+        return Err(format!("无法将账户「{name}」加入本地组「{group}」。{cause}（NetLocalGroupAddMembers 错误 {rc}）"));
+    }
+    // Read back direct membership even if Windows reported a duplicate.
+    if !in_local_group(name, group, false)? || local_sid(name)? != expected_sid {
+        return Err(format!(
+            "无法确认账户「{name}」已加入本地组「{group}」，已停止创建。"
+        ));
     }
     Ok(())
 }
@@ -291,32 +450,60 @@ fn lsa_string(s: &str) -> (LSA_UNICODE_STRING, Vec<u16>) {
     (lus, buf)
 }
 
-fn open_policy() -> Result<HANDLE, String> {
+fn open_policy(write: bool) -> Result<HANDLE, String> {
     let mut attrs: LSA_OBJECT_ATTRIBUTES = unsafe { std::mem::zeroed() };
     attrs.length = std::mem::size_of::<LSA_OBJECT_ATTRIBUTES>() as u32;
     let mut policy: HANDLE = std::ptr::null_mut();
-    let access: u32 = 0x0000_0800 /* POLICY_LOOKUP_NAMES */ | 0x0000_0010 /* POLICY_CREATE_ACCOUNT */;
+    let access = 0x0000_0800 /* POLICY_LOOKUP_NAMES */ | if write {0x10 /* POLICY_CREATE_ACCOUNT */} else {0};
     let st = unsafe { LsaOpenPolicy(std::ptr::null(), &attrs, access, &mut policy) };
     if st != 0 {
         let win = unsafe { LsaNtStatusToWinError(st) };
-        return Err(format!("LsaOpenPolicy failed: NTSTATUS 0x{:08X} (win {})", st as u32, win));
+        return Err(format!(
+            "LsaOpenPolicy failed: NTSTATUS 0x{:08X} (win {})",
+            st as u32, win
+        ));
     }
     Ok(policy)
 }
 
 /// Add/remove the four deny-logon account rights according to `want`.
-pub fn apply_deny_rights(name: &str, want: &DenyRights) -> Result<(), String> {
-    let sid_str = account_sid(name)?;
-    let sid = string_to_sid_bytes(&sid_str)?;
-    let policy = open_policy()?;
+pub fn apply_deny_rights(
+    sid_str: &str,
+    before: &DenyRights,
+    want: &DenyRights,
+    changed: &mut Vec<usize>,
+) -> Result<(), String> {
+    let sid = string_to_sid_bytes(sid_str)?;
+    let current = read_deny_rights(sid_str)?;
+    if current != *before {
+        return Err("系统登录策略已变化，请重新读取后再保存。".into());
+    }
+    if current == *want {
+        return Ok(());
+    }
+    let policy = open_policy(true)?;
     let res = (|| -> Result<(), String> {
-        for (right, selected) in DENY_RIGHTS.iter() {
+        for (index, (right, selected)) in DENY_RIGHTS.iter().enumerate() {
+            if selected(&current) == selected(want) {
+                continue;
+            }
             let (lus, _buf) = lsa_string(right);
             let st = unsafe {
                 if selected(want) {
-                    LsaAddAccountRights(policy, sid.as_ptr() as PSID, &lus as *const LSA_UNICODE_STRING, 1)
+                    LsaAddAccountRights(
+                        policy,
+                        sid.as_ptr() as PSID,
+                        &lus as *const LSA_UNICODE_STRING,
+                        1,
+                    )
                 } else {
-                    LsaRemoveAccountRights(policy, sid.as_ptr() as PSID, 0, &lus as *const LSA_UNICODE_STRING, 1)
+                    LsaRemoveAccountRights(
+                        policy,
+                        sid.as_ptr() as PSID,
+                        0,
+                        &lus as *const LSA_UNICODE_STRING,
+                        1,
+                    )
                 }
             };
             if st != 0 {
@@ -325,11 +512,12 @@ pub fn apply_deny_rights(name: &str, want: &DenyRights) -> Result<(), String> {
                     "{} '{}' for '{}' failed: NTSTATUS 0x{:08X} (win {})",
                     if selected(want) { "add" } else { "remove" },
                     right,
-                    name,
+                    sid_str,
                     st as u32,
                     win
                 ));
             }
+            changed.push(index);
         }
         Ok(())
     })();
@@ -338,7 +526,7 @@ pub fn apply_deny_rights(name: &str, want: &DenyRights) -> Result<(), String> {
 }
 
 /// Read the four deny rights currently assigned to the account (true = assigned).
-pub fn read_deny_rights(name: &str) -> Result<DenyRights, String> {
+pub fn read_deny_rights(sid_str: &str) -> Result<DenyRights, String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn LsaEnumerateAccountRights(
@@ -349,9 +537,8 @@ pub fn read_deny_rights(name: &str) -> Result<DenyRights, String> {
         ) -> i32;
         fn LsaFreeMemory(buffer: *mut c_void) -> i32;
     }
-    let sid_str = account_sid(name)?;
-    let sid = string_to_sid_bytes(&sid_str)?;
-    let policy = open_policy()?;
+    let sid = string_to_sid_bytes(sid_str)?;
+    let policy = open_policy(false)?;
     let mut out = DenyRights::default();
     let res = (|| -> Result<(), String> {
         let mut rights: *mut LSA_UNICODE_STRING = std::ptr::null_mut();
@@ -365,7 +552,10 @@ pub fn read_deny_rights(name: &str) -> Result<DenyRights, String> {
                 return Ok(());
             }
             let win = unsafe { LsaNtStatusToWinError(st) };
-            return Err(format!("LsaEnumerateAccountRights failed: 0x{:08X} (win {})", st as u32, win));
+            return Err(format!(
+                "LsaEnumerateAccountRights failed: 0x{:08X} (win {})",
+                st as u32, win
+            ));
         }
         for i in 0..count as usize {
             let item = unsafe { &*rights.add(i) };
@@ -374,16 +564,14 @@ pub fn read_deny_rights(name: &str) -> Result<DenyRights, String> {
             }
             let sl = unsafe { std::slice::from_raw_parts(item.buffer, (item.length / 2) as usize) };
             let s = String::from_utf16_lossy(sl);
-            for (name, sel) in DENY_RIGHTS.iter() {
-                if s.eq_ignore_ascii_case(name) {
-                    let mut d = out;
-                    if name.starts_with("SeDenyInteractive") { d.interactive = true; }
-                    if name.starts_with("SeDenyNetwork") { d.network = true; }
-                    if name.starts_with("SeDenyRemoteInteractive") { d.remote_interactive = true; }
-                    if name.starts_with("SeDenyService") { d.service = true; }
-                    let _ = sel;
-                    out = d;
-                }
+            if s.eq_ignore_ascii_case("SeDenyInteractiveLogonRight") {
+                out.interactive = true;
+            } else if s.eq_ignore_ascii_case("SeDenyNetworkLogonRight") {
+                out.network = true;
+            } else if s.eq_ignore_ascii_case("SeDenyRemoteInteractiveLogonRight") {
+                out.remote_interactive = true;
+            } else if s.eq_ignore_ascii_case("SeDenyServiceLogonRight") {
+                out.service = true;
             }
         }
         if !rights.is_null() {
@@ -396,7 +584,29 @@ pub fn read_deny_rights(name: &str) -> Result<DenyRights, String> {
     Ok(out)
 }
 
-const WINLOGON_USERLIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList";
+const WINLOGON_USERLIST: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList";
+
+pub fn hidden_from_logon(name: &str) -> Result<bool, String> {
+    let mut data = 0u32;
+    let mut size = 4u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(WINLOGON_USERLIST).as_ptr(),
+            wide(name).as_ptr(),
+            0x10,
+            std::ptr::null_mut(),
+            &mut data as *mut _ as *mut c_void,
+            &mut size,
+        )
+    };
+    match rc {
+        0 => Ok(data == 0),
+        2 | 3 => Ok(false),
+        _ => Err(format!("无法读取登录界面状态，错误 {}", rc)),
+    }
+}
 
 pub fn set_hidden_from_logon(name: &str, hide: bool) -> Result<(), String> {
     unsafe {
@@ -413,12 +623,20 @@ pub fn set_hidden_from_logon(name: &str, hide: bool) -> Result<(), String> {
                 4,
             );
             if rc != 0 {
-                return Err(format!("RegSetKeyValue(UserList\\{}) failed: win {}", name, rc));
+                return Err(format!(
+                    "RegSetKeyValue(UserList\\{}) failed: win {}",
+                    name, rc
+                ));
             }
         } else {
             let rc = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, wkey.as_ptr(), wval.as_ptr());
-            if rc != 0 && rc != 2 /* ERROR_FILE_NOT_FOUND */ {
-                return Err(format!("RegDeleteKeyValue(UserList\\{}) failed: win {}", name, rc));
+            if rc != 0 && rc != 2
+            /* ERROR_FILE_NOT_FOUND */
+            {
+                return Err(format!(
+                    "RegDeleteKeyValue(UserList\\{}) failed: win {}",
+                    name, rc
+                ));
             }
         }
     }
@@ -427,7 +645,10 @@ pub fn set_hidden_from_logon(name: &str, hide: bool) -> Result<(), String> {
 
 pub fn profile_path(sid: &str) -> Option<String> {
     unsafe {
-        let sub = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{}", sid);
+        let sub = format!(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{}",
+            sid
+        );
         let wsub = wide(&sub);
         let wval = wide("ProfileImagePath");
         let mut buf = vec![0u16; 1024];
@@ -472,7 +693,9 @@ pub fn remove_dir_tree_no_follow(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| format!("remove link '{}': {}", path.display(), e));
     }
     if is_dir {
-        for e in std::fs::read_dir(path).map_err(|e| format!("readdir '{}': {}", path.display(), e))? {
+        for e in
+            std::fs::read_dir(path).map_err(|e| format!("readdir '{}': {}", path.display(), e))?
+        {
             let e = e.map_err(|e| format!("readdir '{}': {}", path.display(), e))?;
             remove_dir_tree_no_follow(&e.path())?;
         }
@@ -484,32 +707,22 @@ pub fn remove_dir_tree_no_follow(path: &std::path::Path) -> Result<(), String> {
 
 /// Remove the user profile directory (without following junctions) and its ProfileList entry.
 pub fn delete_profile(sid: &str) -> Result<Option<String>, String> {
-    let Some(path) = profile_path(sid) else {
-        return Ok(None);
-    };
-    let p = std::path::PathBuf::from(&path);
-    if !p.exists() {
-        // still remove registry entry if present
-        unsafe {
-            let sub = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{}", sid);
-            let w = wide(&sub);
-            RegDeleteTreeW(HKEY_LOCAL_MACHINE, w.as_ptr());
+    #[link(name = "userenv")]
+    extern "system" {
+        fn DeleteProfileW(sid: *const u16, path: *const u16, computer: *const u16) -> i32;
+    }
+    if !sid.starts_with("S-1-5-21-") {
+        return Err("拒绝删除非本地用户资料".into());
+    }
+    let original = profile_path(sid);
+    let ok = unsafe { DeleteProfileW(wide(sid).as_ptr(), std::ptr::null(), std::ptr::null()) };
+    if ok == 0 {
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(2 | 3)) || original.is_some() {
+            return Err(format!("资料清理未完成：{}", e));
         }
-        return Ok(Some(path));
     }
-    // Safety: only remove paths under <SystemDrive>\Users
-    let sysdrive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    let users_root = format!("{}\\Users\\", sysdrive);
-    if !p.to_string_lossy().to_lowercase().starts_with(&users_root.to_lowercase()) {
-        return Err(format!("refusing to delete unexpected profile path '{}'", path));
-    }
-    remove_dir_tree_no_follow(&p)?;
-    unsafe {
-        let sub = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{}", sid);
-        let w = wide(&sub);
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, w.as_ptr());
-    }
-    Ok(Some(path))
+    Ok(original)
 }
 
 const PW_UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -520,21 +733,15 @@ const PW_SYMBOL: &[u8] = b"!@#$%^&*-_=+";
 /// 64-character random password containing all four character classes (meets Windows
 /// complexity if enabled). Never logged or stored by the manager.
 pub fn gen_password() -> String {
-    let mut bytes = [0u8; 64];
-    random_bytes(&mut bytes);
+    let mut bytes = zeroize::Zeroizing::new([0u8; 64]);
+    random_bytes(&mut bytes[..]);
     let mut out = String::with_capacity(64);
     let pick = |set: &[u8], v: u8| set[(v as usize) % set.len()] as char;
     out.push(pick(PW_UPPER, bytes[0]));
     out.push(pick(PW_LOWER, bytes[1]));
     out.push(pick(PW_DIGIT, bytes[2]));
     out.push(pick(PW_SYMBOL, bytes[3]));
-    let all: Vec<u8> = [
-        &PW_UPPER[..],
-        &PW_LOWER[..],
-        &PW_DIGIT[..],
-        &PW_SYMBOL[..],
-    ]
-    .concat();
+    let all: Vec<u8> = [&PW_UPPER[..], &PW_LOWER[..], &PW_DIGIT[..], &PW_SYMBOL[..]].concat();
     for b in &bytes[4..] {
         out.push(pick(&all, *b));
     }
@@ -562,15 +769,91 @@ mod tests {
         let sid = account_sid(&user).expect("account_sid");
         assert!(sid.starts_with("S-1-5-21-"), "unexpected sid: {}", sid);
         let p = profile_path(&sid).expect("profile_path");
-        assert!(std::path::Path::new(&p).is_dir(), "profile dir missing: {}", p);
+        assert!(
+            std::path::Path::new(&p).is_dir(),
+            "profile dir missing: {}",
+            p
+        );
         assert!(std::path::Path::new(&p).join("Desktop").is_dir());
     }
 
     #[test]
+    #[ignore = "requires a disposable, unprivileged local group in Windows Sandbox"]
+    fn sandbox_local_group_member() {
+        let tag = std::env::var("SANDBOX_TEST_TAG").unwrap();
+        let suffix = tag.strip_prefix("MemberQa").unwrap();
+        assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            crate::store::root(),
+            std::path::Path::new(r"C:\Program Files").join(&tag)
+        );
+        let group = format!("{tag}Group");
+        let name = format!("{tag}Test");
+        assert_ne!(group, administrators_group_name().unwrap());
+        assert_eq!(name.encode_utf16().count(), 20);
+        assert!(!query(&name).unwrap().0);
+        let password = zeroize::Zeroizing::new(gen_password());
+        create(&name, &password).unwrap();
+        let sid = local_sid(&name).unwrap();
+        assert_eq!(query(&name).unwrap(), (true, true, false));
+        assert!(add_local_member(&name, "S-1-0-0", &group).is_err());
+        assert!(!in_local_group(&name, &group, false).unwrap());
+        add_local_member(&name, &sid, &group).unwrap();
+        assert!(in_local_group(&name, &group, false).unwrap());
+        add_local_member(&name, &sid, &group).unwrap();
+        assert_eq!(query(&name).unwrap(), (true, true, false));
+        assert_eq!(local_sid(&name).unwrap(), sid);
+        // The fixture independently reads back the SID, then removes both objects in finally.
+    }
+
+    #[test]
+    #[ignore = "requires a disabled temporary standard account in Windows Sandbox"]
+    fn sandbox_policy_fixture() {
+        let tag = std::env::var("QA_LOGIN_TAG").unwrap();
+        let suffix = tag.strip_prefix("LoginQa").unwrap();
+        assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            crate::store::root(),
+            std::path::Path::new(r"C:\Program Files").join(&tag)
+        );
+        let name = format!("{tag}Test");
+        assert_eq!(query(&name).unwrap(), (true, false, false));
+        let sid = local_sid(&name).unwrap();
+        assert_eq!(sid, std::env::var("QA_LOGIN_SID").unwrap());
+        let original = read_deny_rights(&sid).unwrap();
+        assert_eq!(original, DenyRights::default());
+        let test = DenyRights {
+            interactive: true,
+            network: true,
+            remote_interactive: true,
+            service: true,
+        };
+        let mut changed = Vec::new();
+        let write = apply_deny_rights(&sid, &original, &test, &mut changed);
+        let first = read_deny_rights(&sid).unwrap();
+        let view = crate::ops::read_policy(&name, Some(&sid));
+        let mut removed = Vec::new();
+        apply_deny_rights(&sid, &first, &original, &mut removed).unwrap();
+        assert_eq!(read_deny_rights(&sid).unwrap(), original);
+        write.unwrap();
+        assert_eq!(first, test);
+        assert_eq!(view.unwrap().before.rights, test);
+        assert_eq!(changed.len(), 4);
+        assert_eq!(removed.len(), 4);
+    }
+
+    #[test]
     fn microsoft_account_probe_works() {
-        let user = std::env::var("USERNAME").expect("USERNAME");
-        // Must not crash regardless of whether the current account is local or an MSA.
-        let msa = is_microsoft_account(&user).expect("is_microsoft_account");
-        let _ = msa;
+        let names = crate::ops::list_local_users();
+        let user = names.first().expect("本机应当有内置本地账户");
+        is_microsoft_account(user).expect("read local identity provider");
+        let sid = local_sid(user).expect("read local SID");
+        assert!(sid.starts_with("S-1-5-21-"));
+        assert!(confirm_local_sid_absent(&sid)
+            .unwrap_err()
+            .contains("仍属于"));
+        assert!(confirm_local_sid_absent("S-1-5-18").is_err());
+        assert!(is_microsoft_account("invalid\\local\\name").is_err());
+        assert!(local_sid("invalid\\local\\name").is_err());
     }
 }

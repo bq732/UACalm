@@ -1,0 +1,305 @@
+//! One client-drawn title bar, using the same palette as the rest of the viewport.
+use crate::theme::{palette, Palette};
+use egui::{
+    pos2, vec2, Align, Color32, CursorIcon, Pos2, Rect, ResizeDirection, Sense, Stroke, Ui,
+    ViewportCommand as Cmd,
+};
+
+const HEIGHT: f32 = 48.;
+const BUTTON: f32 = 46.;
+const BORDER: f32 = 5.;
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+impl Action {
+    fn command(self) -> Cmd {
+        match self {
+            Self::Minimize => Cmd::Minimized(true),
+            Self::Maximize => Cmd::Maximized(true),
+            Self::Restore => Cmd::Maximized(false),
+            Self::Close => Cmd::Close,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minimize => "最小化",
+            Self::Maximize => "最大化",
+            Self::Restore => "还原",
+            Self::Close => "关闭",
+        }
+    }
+}
+fn button(ui: &mut Ui, rect: Rect, action: Action, pal: Palette) {
+    let r = ui.interact(rect, ui.scope_id().with(action.label()), Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), action.label())
+    });
+    let p = ui.painter();
+    let mut color = pal.ink;
+    if r.hovered() || r.has_focus() || r.is_pointer_button_down_on() {
+        let down = r.is_pointer_button_down_on();
+        let bg = if action == Action::Close {
+            color = Color32::WHITE;
+            if down {
+                Color32::from_rgb(173, 22, 37)
+            } else {
+                Color32::from_rgb(196, 43, 28)
+            }
+        } else if ui.visuals().dark_mode {
+            Color32::from_white_alpha(if down { 22 } else { 35 })
+        } else {
+            Color32::from_black_alpha(if down { 14 } else { 25 })
+        };
+        p.rect_filled(rect, 0, bg);
+    }
+    let c = rect.center();
+    let s = Stroke::new(1.15, color);
+    let line = |a, b| p.line_segment([c + a, c + b], s);
+    match action {
+        Action::Minimize => {
+            line(vec2(-5., 0.), vec2(5., 0.));
+        }
+        Action::Maximize => {
+            p.rect_stroke(
+                Rect::from_center_size(c, vec2(10., 10.)),
+                1,
+                s,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Action::Restore => {
+            p.rect_stroke(
+                Rect::from_center_size(c + vec2(-1., 1.), vec2(8., 8.)),
+                1,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            p.add(egui::Shape::line(
+                vec![
+                    c + vec2(-3., -3.),
+                    c + vec2(-3., -5.),
+                    c + vec2(5., -5.),
+                    c + vec2(5., 3.),
+                    c + vec2(3., 3.),
+                ],
+                s,
+            ));
+        }
+        Action::Close => {
+            line(vec2(-5., -5.), vec2(5., 5.));
+            line(vec2(-5., 5.), vec2(5., -5.));
+        }
+    }
+    if r.on_hover_text(action.label()).clicked() {
+        ui.ctx().send_viewport_cmd(action.command());
+    }
+}
+fn edge(rect: Rect, p: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
+    use ResizeDirection::*;
+    if !rect.contains(p) {
+        return None;
+    }
+    let x = if p.x < rect.left() + BORDER {
+        -1
+    } else if p.x > rect.right() - BORDER {
+        1
+    } else {
+        0
+    };
+    let y = if p.y < rect.top() + BORDER {
+        -1
+    } else if p.y > rect.bottom() - BORDER {
+        1
+    } else {
+        0
+    };
+    Some(match (x, y) {
+        (-1, -1) => (NorthWest, CursorIcon::ResizeNwSe),
+        (1, 1) => (SouthEast, CursorIcon::ResizeNwSe),
+        (1, -1) => (NorthEast, CursorIcon::ResizeNeSw),
+        (-1, 1) => (SouthWest, CursorIcon::ResizeNeSw),
+        (-1, 0) => (West, CursorIcon::ResizeHorizontal),
+        (1, 0) => (East, CursorIcon::ResizeHorizontal),
+        (0, -1) => (North, CursorIcon::ResizeVertical),
+        (0, 1) => (South, CursorIcon::ResizeVertical),
+        _ => return None,
+    })
+}
+pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
+    let pal = palette(ui);
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    let toggle = if maximized {
+        Action::Restore
+    } else {
+        Action::Maximize
+    };
+    let bounds = ui.max_rect();
+    let border = if maximized { 0. } else { BORDER };
+    if !maximized {
+        if let Some((direction, cursor)) = ui
+            .input(|i| i.pointer.hover_pos())
+            .and_then(|p| edge(bounds, p))
+        {
+            ui.ctx().set_cursor_icon(cursor);
+            if ui.input(|i| i.pointer.primary_pressed()) {
+                ui.ctx().send_viewport_cmd(Cmd::BeginResize(direction));
+            }
+        }
+    }
+    egui::Panel::top("app-caption")
+        .frame(egui::Frame::new().fill(pal.pane))
+        .exact_size(HEIGHT)
+        .show(ui, |ui| {
+            let full = ui.max_rect();
+            let top = full.top();
+            let mut right = full.right() - border;
+            for action in [Action::Close, toggle, Action::Minimize] {
+                let rect = Rect::from_min_max(
+                    pos2(right - BUTTON, top + border),
+                    pos2(right, top + HEIGHT),
+                );
+                button(ui, rect, action, pal);
+                right -= BUTTON;
+            }
+            let tools = Rect::from_min_max(
+                pos2(right - 390., top + 8.),
+                pos2(right - 12., top + HEIGHT - 8.),
+            );
+            let toolbar_rect = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(tools)
+                        .layout(egui::Layout::right_to_left(Align::Center)),
+                    toolbar,
+                )
+                .response
+                .rect;
+            let drag = Rect::from_min_max(
+                pos2(full.left() + border, top + border),
+                pos2(toolbar_rect.left().max(tools.left()), top + HEIGHT),
+            );
+            let r = ui.interact(drag, ui.scope_id().with("move"), Sense::click_and_drag());
+            let p = ui.painter();
+            let logo =
+                Rect::from_center_size(pos2(full.left() + 29., tools.center().y), vec2(26., 26.));
+            p.rect_filled(logo, 6, pal.accent);
+            for dy in [-5., 1.] {
+                let tip = logo.center() + vec2(0., dy);
+                p.add(egui::Shape::line(
+                    vec![tip + vec2(-6., 5.), tip, tip + vec2(6., 5.)],
+                    Stroke::new(2., pal.on_accent),
+                ));
+            }
+            p.text(
+                pos2(full.left() + 53., tools.center().y),
+                egui::Align2::LEFT_CENTER,
+                "启动管理",
+                egui::FontId::proportional(17.),
+                pal.ink,
+            );
+            if r.double_clicked() {
+                ui.ctx().send_viewport_cmd(toggle.command());
+            } else if r.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(Cmd::StartDrag);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, PointerButton, RawInput, ViewportId};
+    fn frame(ctx: &Context, max: bool, event: Event) -> Vec<Cmd> {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 560.))),
+            events: vec![event],
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .maximized = Some(max);
+        let mut out = ctx.run_ui(input, |ui| {
+            show(ui, |ui| {
+                ui.label("工具");
+            })
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .remove(&ViewportId::ROOT)
+            .unwrap()
+            .commands
+            .to_vec()
+    }
+    fn press(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        }
+    }
+    fn click(ctx: &Context, max: bool, pos: Pos2) -> Vec<Cmd> {
+        frame(ctx, max, Event::PointerMoved(pos));
+        frame(ctx, max, press(pos, true));
+        frame(ctx, max, press(pos, false))
+    }
+    #[test]
+    fn caption_buttons() {
+        for (x, max, expected) in [
+            (872., false, Cmd::Close),
+            (826., false, Cmd::Maximized(true)),
+            (826., true, Cmd::Maximized(false)),
+            (780., false, Cmd::Minimized(true)),
+        ] {
+            let ctx = Context::default();
+            let cmds = click(&ctx, max, pos2(x, 24.));
+            assert!(cmds.contains(&expected), "{x} {cmds:?}");
+        }
+    }
+    #[test]
+    fn drag_and_double_click() {
+        let ctx = Context::default();
+        let p = pos2(160., 24.);
+        click(&ctx, false, p);
+        assert!(click(&ctx, false, p).contains(&Cmd::Maximized(true)));
+        let ctx = Context::default();
+        frame(&ctx, false, Event::PointerMoved(p));
+        frame(&ctx, false, press(p, true));
+        assert!(
+            frame(&ctx, false, Event::PointerMoved(p + vec2(40., 0.))).contains(&Cmd::StartDrag)
+        );
+    }
+    #[test]
+    fn resize_edges_and_maximized_window() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 560.));
+        use ResizeDirection::*;
+        for (x, y, d) in [
+            (1., 1., NorthWest),
+            (450., 1., North),
+            (899., 1., NorthEast),
+            (899., 250., East),
+            (899., 559., SouthEast),
+            (450., 559., South),
+            (1., 559., SouthWest),
+            (1., 250., West),
+        ] {
+            assert_eq!(edge(rect, pos2(x, y)).unwrap().0, d);
+        }
+        assert!(edge(rect, rect.center()).is_none());
+        for max in [false, true] {
+            let ctx = Context::default();
+            let p = pos2(1., 250.);
+            frame(&ctx, max, Event::PointerMoved(p));
+            assert_eq!(
+                frame(&ctx, max, press(p, true)).contains(&Cmd::BeginResize(West)),
+                !max
+            );
+        }
+    }
+}

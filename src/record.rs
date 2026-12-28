@@ -1,29 +1,60 @@
 //! Per-record configuration (`record.ini`) read by the three runtime executables.
 //!
-//! Layout (there is NO fixed absolute location — the manager copies the executables into
-//! `<anywhere>\records\<record-id>\`; whatever directory the executables sit in is the record
-//! directory):
+//! Three runtime executables and record.ini live in runtime/<id>.
+//! records/<name> contains only user-supplied target files.
 //!
-//!   <record dir>\
-//!       SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
-//!       record.ini      ← this file (admin-only writable, together with the directory)
-//!       启动目标\        ← launch targets (relative path argument base)
-//!
-//! Two modes:
 //!   * `mode=password`    (default) dedicated local admin account + stored-password task A
 //!                        (LauncherHelper) + SYSTEM task B (SessionLauncher /admin /task);
 //!   * `mode=interactive` single interactive user task (SessionLauncher /self), target is
 //!                        launched directly with the user's own elevated token; `helper_task`
 //!                        is empty/unused.
 //!
-//! At startup every runtime executable verifies that its own directory is admin-only
-//! writable (owner SYSTEM/Administrators/TrustedInstaller, no write-like ACE for anyone
-//! else), then loads `record.ini` from that same directory. There is no legacy fallback:
-//! missing or incomplete `record.ini` is a hard failure.
-
+//! The runtime checks both directories and binds the config to its own id.
 use std::path::Path;
 
 pub const RECORD_FILE: &str = "record.ini";
+
+/// A single Win32 directory component, also safe to round-trip in record.ini.
+pub fn name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("请填写记录名称");
+    }
+    if name.trim() != name || name.ends_with('.') {
+        return Some("名称首尾不能有空格，也不能以句点结尾");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return Some(r#"名称不能含控制字符或 \ / : * ? " < > |"#);
+    }
+    if name.encode_utf16().count() > 255 {
+        return Some("记录名称过长，请缩短后再试");
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        return Some("这是 Windows 保留的设备名，请更换记录名称");
+    }
+    None
+}
+
 pub const MODE_PASSWORD: &str = "password";
 pub const MODE_INTERACTIVE: &str = "interactive";
 
@@ -144,7 +175,8 @@ mod tests {
         assert_eq!(c2.mode, MODE_PASSWORD);
         assert_eq!(c2.helper_task, "h");
 
-        let i = RecordConfig::parse("id=r2\nname=n\nmode=interactive\nadmin_account=u\ngame_task=g\n");
+        let i =
+            RecordConfig::parse("id=r2\nname=n\nmode=interactive\nadmin_account=u\ngame_task=g\n");
         assert!(i.is_interactive());
         assert!(i.helper_task.is_empty());
         let i2 = RecordConfig::parse(&i.to_ini());

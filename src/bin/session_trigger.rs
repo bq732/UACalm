@@ -2,16 +2,15 @@
 //! SessionTrigger.exe — general trigger for the standard user.
 //!
 //! Usage:
-//!   SessionTrigger.exe <relative target under 启动目标>
+//!   SessionTrigger.exe <relative target under records/<name>>
 //!   SessionTrigger.exe 原神.lnk
 //!   SessionTrigger.exe 工具\notepad.exe
 //!
 //! What it does (no elevation, no password, writes NO files anywhere):
-//!   1. refuses to run unless its own directory (the record directory, wherever it is) is
+//!   1. refuses to run unless its own runtime directory is
 //!      admin-only writable and holds a valid `record.ini`;
 //!   2. validates the argument as a plain *relative* path whose target is an existing
-//!      `.exe` / `.lnk` canonically inside the record's `启动目标\` directory (next to
-//!      this exe);
+//!      `.exe` / `.lnk` canonically inside the named record directory;
 //!   3. calls the Task Scheduler COM API directly:
 //!        Schedule.Service -> GetFolder("\") -> GetTask(record.ini's game_task)
 //!        -> IRegisteredTask::Run(<payload>)
@@ -47,11 +46,11 @@ fn fail(code: i32, text: &str) -> ! {
 
 fn usage_text() -> String {
     let mut s = String::from(
-        "用法: SessionTrigger.exe <启动目标 下的相对路径>\n例如: SessionTrigger.exe 原神.lnk\n",
+        "用法: SessionTrigger.exe <相对于记录目录的路径>\n例如: SessionTrigger.exe 原神.lnk\n",
     );
     let targets = list_targets();
     if targets.is_empty() {
-        s.push_str("\n(启动目标 目录下目前没有 .exe / .lnk)");
+        s.push_str("\n(记录目录中目前没有 .exe / .lnk)");
     } else {
         s.push_str("\n当前可用目标:\n");
         for t in targets {
