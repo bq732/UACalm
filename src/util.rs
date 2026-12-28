@@ -342,6 +342,36 @@ pub fn has_logged_on_user(session: u32) -> bool {
     !session_user_name(session).is_empty()
 }
 
+/// Session that should host the elevated target process: the physical console session when a
+/// user is logged on there, otherwise the first WTS session in the Active state that has a
+/// logged-on user (for example when the user signed in over Remote Desktop while the console
+/// sits at the login screen). `None` when no interactive user session exists.
+pub fn active_user_session() -> Option<u32> {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    if has_logged_on_user(console) {
+        return Some(console);
+    }
+    unsafe {
+        let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: DWORD = 0;
+        if WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut info, &mut count) == 0 {
+            return None;
+        }
+        let mut found = None;
+        if !info.is_null() {
+            let list = std::slice::from_raw_parts(info, count as usize);
+            for s in list {
+                if s.State == WTS_ACTIVE && s.SessionId != 0 && has_logged_on_user(s.SessionId) {
+                    found = Some(s.SessionId);
+                    break;
+                }
+            }
+            WTSFreeMemory(info as *mut c_void);
+        }
+        found
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tokens / SIDs
 // ---------------------------------------------------------------------------

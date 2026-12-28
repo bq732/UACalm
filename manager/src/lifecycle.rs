@@ -46,6 +46,9 @@ fn check_policy_target(rec: &Record) -> Result<(), String> {
 
 fn set_new_account_policy(rec: &Record, initial: LoginPolicy) -> Result<(), String> {
     check_policy_target(rec)?;
+    // "拒绝本地登录" and "从登录界面隐藏" are one combined option: the hide flag follows
+    // the deny-local-logon right.
+    let initial = initial.synced();
     let current = login_policy::inspect(rec)?;
     if initial.rights != current.rights {
         accounts::apply_deny_rights(

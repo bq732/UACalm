@@ -61,6 +61,16 @@ pub const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
 
 // --- WTS_INFO_CLASS -------------------------------------------------------
 pub const WTS_USER_NAME_CLASS: u32 = 5;
+/// WTS_CONNECTSTATE_CLASS value for a session with a logged-on user and an active station.
+pub const WTS_ACTIVE: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WTS_SESSION_INFOW {
+    pub SessionId: DWORD,
+    pub pWinStationName: LPCWSTR,
+    pub State: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -375,4 +385,11 @@ extern "system" {
         pBytesReturned: *mut DWORD,
     ) -> BOOL;
     pub fn WTSFreeMemory(pMemory: *mut c_void);
+    pub fn WTSEnumerateSessionsW(
+        hServer: HANDLE,
+        Reserved: DWORD,
+        Version: DWORD,
+        ppSessionInfo: *mut *mut WTS_SESSION_INFOW,
+        pCount: *mut DWORD,
+    ) -> BOOL;
 }

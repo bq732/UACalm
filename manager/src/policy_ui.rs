@@ -158,7 +158,6 @@ impl Panel {
             value: Default::default(),
             editable: true,
         };
-        let placeholder = self.preview.is_none() && !loaded;
         let edit = self
             .state
             .as_mut()
@@ -184,20 +183,13 @@ impl Panel {
         ui.add_enabled_ui(
             loaded && enabled && edit.editable && self.error.is_none(),
             |ui| {
+                // "拒绝本地登录" and "从登录界面隐藏" are presented as one combined option;
+                // the hidden flag always follows the deny-local-logon right.
                 check_group(ui, &mut edit.value.rights);
-                ui.horizontal_wrapped(|ui| {
-                    if placeholder {
-                        muted(ui, "读取后显示登录界面设置。");
-                    } else if edit.before.hidden {
-                        let mut restore = !edit.value.hidden;
-                        ui.checkbox(&mut restore, "恢复在登录界面显示（当前已隐藏）");
-                        edit.value.hidden = !restore;
-                    } else {
-                        muted(ui, "登录界面未设置隐藏。");
-                    }
-                });
+                edit.value.hidden = edit.value.rights.interactive;
             },
         );
+        edit.value.hidden = edit.value.rights.interactive;
     }
 }
 

@@ -145,7 +145,6 @@ pub struct IDispatch {
 #[link(name = "ole32")]
 extern "system" {
     fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> HRESULT;
-    fn CoUninitialize();
     fn CoCreateInstance(
         rclsid: *const GUID,
         pUnkOuter: *mut c_void,
@@ -201,24 +200,30 @@ impl Drop for Dispatch {
     }
 }
 
-/// Keeps COM initialized for its lifetime (CoUninitialize on drop when we did the init).
-pub struct ComGuard {
-    initialized: bool,
+thread_local! {
+    static COM_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Keeps COM initialized for the calling thread. COM is initialized once per thread and
+/// deliberately never uninitialized: a per-call `CoUninitialize` guard can run before
+/// temporaries in a caller's tail expression are dropped (e.g. a Task Scheduler object
+/// returned from a `match` IIFE), releasing a COM object after its apartment is gone and
+/// crashing the process. Leaving the thread's apartment initialized until process exit is
+/// the standard safe lifetime for a GUI/short-lived tool.
+pub struct ComGuard;
 impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.initialized {
-            unsafe { CoUninitialize() };
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 pub fn init() -> Result<ComGuard, String> {
+    let already = COM_INITIALIZED.with(|done| done.get());
+    if already {
+        return Ok(ComGuard);
+    }
     let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
-    if hr >= 0 {
-        Ok(ComGuard { initialized: true })
-    } else if hr == RPC_E_CHANGED_MODE {
-        Ok(ComGuard { initialized: false })
+    if hr >= 0 || hr == RPC_E_CHANGED_MODE {
+        COM_INITIALIZED.with(|done| done.set(true));
+        Ok(ComGuard)
     } else {
         Err(format!("CoInitializeEx failed: {}", hr_hex(hr)))
     }

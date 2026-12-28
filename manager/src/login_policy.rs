@@ -6,6 +6,15 @@ pub struct LoginPolicy {
     pub rights: DenyRights,
     pub hidden: bool,
 }
+impl LoginPolicy {
+    /// The two settings are edited as one option ("拒绝本地登录并隐藏登录界面显示").
+    /// When Windows reports them out of sync, the "deny local logon" right is authoritative:
+    /// saving writes this normalized value so the hidden flag always follows the right.
+    pub fn synced(mut self) -> Self {
+        self.hidden = self.rights.interactive;
+        self
+    }
+}
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PolicyEdit {
     pub sid: String,
@@ -53,7 +62,9 @@ pub fn read_policy(name: &str, bound_sid: Option<&str>) -> Result<PolicyEdit, St
     Ok(PolicyEdit {
         sid,
         before,
-        value: before,
+        // The UI shows one combined option; if Windows currently has them out of sync,
+        // present the derived value (deny local logon wins) so saving repairs the hidden flag.
+        value: before.synced(),
         editable,
     })
 }
@@ -72,8 +83,8 @@ pub(super) fn validate(rec: &Record, edit: &PolicyEdit) -> Result<(), String> {
     if !edit.editable || !different_operator(&rec.admin_sid) {
         return Err("无法核对操作身份或正在修改当前管理员的登录策略，已停止。".into());
     }
-    if !edit.before.hidden && edit.value.hidden {
-        return Err("已有账户仅支持恢复登录界面显示。".into());
+    if edit.value.hidden != edit.value.rights.interactive {
+        return Err("登录界面隐藏状态必须与“拒绝本地登录”保持一致，请重新读取后再保存。".into());
     }
     if inspect(rec)? != edit.before {
         return Err("Windows 的账户设置在编辑期间发生变化，请重新读取后再保存。".into());
@@ -86,7 +97,8 @@ pub(super) fn validate(rec: &Record, edit: &PolicyEdit) -> Result<(), String> {
 #[derive(Default)]
 pub(super) struct Undo {
     rights: Option<(DenyRights, DenyRights)>,
-    restored_display: bool,
+    /// (original, written) — the hidden flag follows the deny-local-logon right in both ways.
+    hidden: Option<(bool, bool)>,
 }
 impl Undo {
     pub(super) fn apply(&mut self, rec: &Record, edit: &PolicyEdit) -> Result<(), String> {
@@ -95,7 +107,7 @@ impl Undo {
             return Ok(());
         }
         let old = edit.before;
-        let new = edit.value;
+        let new = edit.value.synced();
         if old.rights != new.rights {
             let mut changed = Vec::new();
             let result =
@@ -109,10 +121,10 @@ impl Undo {
             }
             result?;
         }
-        if old.hidden && !new.hidden {
+        if old.hidden != new.hidden {
             identity::admin(rec)?;
-            accounts::set_hidden_from_logon(&rec.admin_account, false)?;
-            self.restored_display = true;
+            self.hidden = Some((old.hidden, new.hidden));
+            accounts::set_hidden_from_logon(&rec.admin_account, new.hidden)?;
         }
         if inspect(rec)? != new {
             return Err("写入后系统返回的登录策略与选择不一致，请重新读取。".into());
@@ -141,8 +153,18 @@ impl Undo {
                 }
             }
         }
-        if self.restored_display {
-            return Err("登录界面已恢复显示，其他修改已撤回。请核对系统现值。".into());
+        if let Some((original, written)) = self.hidden {
+            identity::admin(rec)?;
+            let current = accounts::hidden_from_logon(&rec.admin_account)?;
+            if current != original {
+                if current != written {
+                    return Err("登录界面显示状态在操作期间被其他程序更改，无法自动恢复。".into());
+                }
+                accounts::set_hidden_from_logon(&rec.admin_account, original)?;
+                if accounts::hidden_from_logon(&rec.admin_account)? != original {
+                    return Err("恢复登录界面显示状态失败。".into());
+                }
+            }
         }
         Ok(())
     }
@@ -154,5 +176,33 @@ fn copy_right(index: usize, from: &DenyRights, to: &mut DenyRights) {
         2 => to.remote_interactive = from.remote_interactive,
         3 => to.service = from.service,
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_follows_deny_local_logon_right() {
+        let visible_but_hidden = LoginPolicy {
+            rights: DenyRights { interactive: false, ..Default::default() },
+            hidden: true,
+        };
+        let synced = visible_but_hidden.synced();
+        assert!(!synced.hidden && !synced.rights.interactive);
+
+        let denied_but_visible = LoginPolicy {
+            rights: DenyRights { interactive: true, ..Default::default() },
+            hidden: false,
+        };
+        let synced = denied_but_visible.synced();
+        assert!(synced.hidden && synced.rights.interactive);
+
+        let consistent = LoginPolicy {
+            rights: DenyRights { interactive: true, network: true, ..Default::default() },
+            hidden: true,
+        };
+        assert_eq!(consistent.synced(), consistent);
     }
 }

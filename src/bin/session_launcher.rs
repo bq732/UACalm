@@ -167,9 +167,9 @@ fn main() {
         return;
     };
     let cur_sess = current_session_id();
-    let active = unsafe { WTSGetActiveConsoleSessionId() };
+    let active = active_user_session();
     log(&format!(
-        "SessionLauncher starting: pid={} session={} active_console_session={} elevated={}",
+        "SessionLauncher starting: pid={} session={} active_console_session={:?} elevated={}",
         std::process::id(),
         cur_sess,
         active,
@@ -181,10 +181,10 @@ fn main() {
         display_path(&target_path)
     ));
 
-    if !has_logged_on_user(active) {
+    let Some(active) = active else {
         log("ERROR: No active logged-on console session found. Aborting launch as user.");
         return;
-    }
+    };
 
     if cur_sess != active {
         // The SYSTEM task normally starts in session 0; re-launch ourselves as SYSTEM inside
@@ -221,7 +221,7 @@ fn main() {
         return;
     }
 
-    match launch_elevated(&spec, Some(cfg.admin_account.as_str()), &cfg.helper_task) {
+    match launch_elevated(&spec, Some(cfg.admin_account.as_str()), &cfg.helper_task, active) {
         Ok(pid) => log(&format!(
             "Launched ELEVATED as the token-host account. PID={}",
             pid
@@ -357,8 +357,8 @@ fn launch_elevated(
     spec: &LaunchSpec,
     user_filter: Option<&str>,
     helper_task: &str,
+    session: u32,
 ) -> Result<u32, String> {
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
     log(&format!("Target session: {}", session));
 
     // Trigger the helper task on demand (it has no trigger). The helper lives only ~3 s,

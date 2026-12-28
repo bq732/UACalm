@@ -234,12 +234,14 @@ pub fn check_group(ui: &mut Ui, rights: &mut crate::accounts::DenyRights) {
         &mut rights.service,
     ];
     let labels = [
-        "拒绝本地登录",
+        "拒绝本地登录并隐藏登录界面显示",
         "拒绝从网络访问这台计算机",
         "拒绝通过远程桌面服务登录",
         "拒绝以服务身份登录",
     ];
-    let columns = if ui.available_width() >= 440. { 2 } else { 1 };
+    // The combined logon/hide label is long; keep two columns only when each column
+    // has enough room so the label never truncated or collides with its neighbour.
+    let columns = if ui.available_width() >= 560. { 2 } else { 1 };
     let mut items = values.into_iter().zip(labels);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 4.;

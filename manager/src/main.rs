@@ -909,7 +909,7 @@ impl App {
                             if let Some(e)=ops::new_account_error(&form.admin_account){ui.colored_label(palette(ui).red,e);}
                             else {muted(ui,"生成 64 位随机密码。请为这条记录使用独立的账户。");}
                             check_group(ui,&mut form.initial.rights);
-                            ui.checkbox(&mut form.initial.hidden,"从登录界面隐藏");
+                            form.initial.hidden = form.initial.rights.interactive;
                         } else {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("账户名");
@@ -957,6 +957,8 @@ impl App {
                 } else {
                     form.admin_account.clone()
                 };
+                let mut initial = form.initial;
+                initial.hidden = initial.rights.interactive;
                 let req = ops::CreateRequest {
                     name: form.name.clone(),
                     create_new_admin: if interactive {
@@ -979,7 +981,7 @@ impl App {
                     } else {
                         parse_users(&form.allowed_users, &self.local_users)
                     },
-                    initial: form.initial,
+                    initial,
                     policy: if !interactive && !form.create_new_admin {
                         form.policy.current()
                     } else {
