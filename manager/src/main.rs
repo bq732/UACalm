@@ -59,6 +59,9 @@ const OVERVIEW_CARDS: [(&str, &str, &str, &str, bool, u8); 2] = [
     ),
 ];
 
+const S4U_NOTICE: &str =
+    "提示：自动提权模式下，标准用户提权后需要访问网络共享 / 远程认证时，S4U 令牌不带用户凭据，无法通过这些认证；可改用「专用管理员账户」模式，或以管理员账户登录后触发。";
+
 fn main() {
     // Require elevation: relaunch via UAC when started as a filtered token.
     if !session_launcher::util::current_elevated() {
@@ -826,6 +829,11 @@ impl App {
                             });
                         }
                     });
+                    ui.add_space(2.);
+                    ui.add(
+                        egui::Label::new(RichText::new(S4U_NOTICE).color(pal.mute).size(13.))
+                            .wrap(),
+                    );
                     ui.add_space(4.);
                     surface(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -999,6 +1007,9 @@ impl App {
                         if tab(ui,"自动提权",form.standard){form.standard=true;}
                     });
                     muted(ui,if form.standard{"名单内的用户触发后以本人身份提权：当前登录用户为管理员时直接使用其现有完整令牌；非管理员时使用一次性 S4U 管理员令牌。不建账户、不存密码，无需新建任务（共用本实例的全局 SYSTEM 任务）。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存；新建记录时创建 1 条凭据任务，并共用本实例的全局 SYSTEM 任务。"});
+                    if form.standard {
+                        ui.add(egui::Label::new(RichText::new(S4U_NOTICE).color(palette(ui).mute).size(13.)).wrap());
+                    }
                 });
                 ui.separator();
                 field(ui,"管理员账户",|ui|{if form.standard {
@@ -1161,6 +1172,9 @@ impl App {
             })
             .color(pal.mute),
         );
+        if rec.standard() {
+            ui.add(egui::Label::new(RichText::new(S4U_NOTICE).color(pal.mute).size(13.)).wrap());
+        }
         if !rec.pending.is_empty() {
             let message = if rec.rotation_resume().is_some() {
                 "密码轮换尚未完成，凭据可能不同步。请在「维护」中重新确认轮换，再继续之前的操作。"
