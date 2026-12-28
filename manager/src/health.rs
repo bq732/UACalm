@@ -235,8 +235,8 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
                         );
                     } else {
                         match accounts::is_microsoft_account(&record.admin_account) {
-                            Ok(true) => push(false, "管理员账户是 Microsoft 账户：存储密码模式不应保存微软账户密码（S4U 下 DPAPI 也不可用），请改用“新建专用本地管理员”或“免打扰白名单”模式".to_string()),
-                            Ok(false) => push(true, "管理员账户为本地账户（可使用存储密码模式）".to_string()),
+                            Ok(true) => push(false, "管理员账户是 Microsoft 账户：专用管理员账户（存储密码）模式请使用本地管理员账户，请改用“新建专用本地管理员”或“免打扰白名单”模式".to_string()),
+                            Ok(false) => push(true, "管理员账户为本地账户（可使用专用管理员账户模式）".to_string()),
                             Err(e) => push(false, format!("无法判断管理员账户是否为 Microsoft 账户: {}", e)),
                         }
                         match read_policy(&record.admin_account, Some(&record.admin_sid)) {
@@ -266,7 +266,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         push(false, format!("{}尚未完成", record.pending))
     }
     if record.is_password() {
-        for (helper, label) in [(true, "凭据任务"), (false, "全局启动任务")] {
+        for (helper, label) in [(true, "凭据任务"), (false, "全局 SYSTEM 任务")] {
             match task_checks(record, helper) {
                 Ok(()) => push(true, format!("{}身份、操作、触发器与权限正常", label)),
                 Err(e) => push(false, format!("{}异常：{}", label, e)),
@@ -274,13 +274,13 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         }
     } else if record.standard() {
         match task_checks(record, false) {
-            Ok(()) => push(true, "全局启动任务身份、操作、触发器与权限正常".into()),
-            Err(e) => push(false, format!("全局启动任务异常：{}", e)),
+            Ok(()) => push(true, "全局 SYSTEM 任务身份、操作、触发器与权限正常".into()),
+            Err(e) => push(false, format!("全局 SYSTEM 任务异常：{}", e)),
         }
     } else {
         match task_checks(record, false) {
-            Ok(()) => push(true, "启动任务身份、操作、触发器与权限正常".into()),
-            Err(e) => push(false, format!("启动任务异常：{}", e)),
+            Ok(()) => push(true, "免打扰任务身份、操作、触发器与权限正常".into()),
+            Err(e) => push(false, format!("免打扰任务异常：{}", e)),
         }
     }
     out

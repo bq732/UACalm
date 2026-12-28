@@ -185,7 +185,7 @@ impl Maintenance {
     pub(super) fn summary(self) -> &'static str {
         match self {
             Self::Repair => "更新运行时和配置，恢复任务权限。现有任务、密码和 Windows 登录策略保持不变。",
-            Self::Rebuild => "任务缺失、定义不符或上次重建未完成。将按记录重建任务，更新运行时和配置，恢复任务权限，保留 Windows 当前的登录策略。不会更改密码。",
+            Self::Rebuild => "任务缺失、定义不符或上次重建未完成。将重建该记录所需的任务（免打扰任务 / 凭据任务 / 本实例全局 SYSTEM 任务），更新运行时和配置，恢复任务权限，保留 Windows 当前的登录策略。不会更改密码。",
             Self::Rotate => "专用账户将使用新的随机密码。旧密码无法恢复，操作中请勿关闭管理端。",
         }
     }
@@ -200,7 +200,7 @@ impl Confirm {
             Self::Desktop(Some(_)) => "清理本账户桌面权限",
             Self::Desktop(None) => "清理历史桌面权限",
             Self::ClearLogs(_) => "清理运行日志",
-            Self::ClearGlobalTask => "删除全局 SYSTEM 启动任务",
+            Self::ClearGlobalTask => "删除全局 SYSTEM 任务",
         }
     }
 }

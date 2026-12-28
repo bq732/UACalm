@@ -16,6 +16,19 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 // ---------------------------------------------------------------------------
+// kernel32 — cross-session named writer lock
+// ---------------------------------------------------------------------------
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn CreateMutexW(
+        lp_mutex_attributes: *mut c_void,
+        b_initial_owner: BOOL,
+        lp_name: LPCWSTR,
+    ) -> HANDLE;
+}
+
+// ---------------------------------------------------------------------------
 // netapi32 — local users / groups
 // ---------------------------------------------------------------------------
 

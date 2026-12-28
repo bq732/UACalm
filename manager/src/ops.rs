@@ -542,14 +542,14 @@ pub fn ensure_global_game_task() -> Result<bool, String> {
 pub fn clear_global_game_task() -> Result<String, String> {
     let task = store::global_game_task();
     if !tscom::task_exists(&task)? {
-        return Ok(format!("全局 SYSTEM 启动任务 {} 不存在", task));
+        return Ok(format!("全局 SYSTEM 任务 {} 不存在", task));
     }
     tscom::delete_task(&task)?;
     if tscom::task_exists(&task)? {
         return Err(format!("任务 {} 仍然存在", task));
     }
     Ok(format!(
-        "已删除全局 SYSTEM 启动任务 {}（记录、账户与启动凭证未改动）",
+        "已删除全局 SYSTEM 任务 {}（记录、账户与启动凭证未改动）",
         task
     ))
 }
@@ -569,7 +569,7 @@ pub fn register_helper_task(record: &Record, password: &str) -> Result<(), Strin
         exec_time_limit: "PT1M".to_string(),
         parallel: false,
     };
-    tscom::register_task(&spec).map_err(|e| format!("注册任务 A ({}): {}", record.helper_task, e))
+    tscom::register_task(&spec).map_err(|e| format!("注册凭据任务 ({}): {}", record.helper_task, e))
 }
 
 /// Interactive self-elevation mode: one task, principal = the existing admin account,

@@ -533,19 +533,60 @@ pub fn recover() -> Result<(), String> {
     ensure_private_file(&p)
 }
 
-pub fn writer_lock() -> Result<fs::File, String> {
-    lock_at(&store_path().with_extension("lock"))
+/// Cross-session exclusive writer lock backed by a named kernel mutex. The name is a fixed
+/// prefix (`Global\ElevatorManager-Writer-`) plus the installation path hash, so two manager
+/// processes for the same installation conflict regardless of Windows session, while
+/// different installation directories stay independent. No lock file is created or held.
+pub struct WriterLock {
+    handle: crate::ffi::HANDLE,
+    #[allow(dead_code)]
+    name: String,
 }
-fn lock_at(p: &Path) -> Result<fs::File, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    guard_path(p)?;
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .share_mode(0)
-        .open(p)
-        .map_err(|e| format!("无法获得独占写入锁，请关闭其他管理端：{}", e))
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        unsafe {
+            session_launcher::win::CloseHandle(self.handle);
+        }
+    }
+}
+
+pub fn writer_lock_name() -> String {
+    let task = global_game_task();
+    let hash = task
+        .strip_prefix("Elevate-Game-")
+        .unwrap_or(task.as_str());
+    format!("Global\\ElevatorManager-Writer-{hash}")
+}
+
+pub fn writer_lock() -> Result<WriterLock, String> {
+    lock_named(&writer_lock_name())
+}
+
+fn lock_named(name: &str) -> Result<WriterLock, String> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let wname = crate::ffi::wide(name);
+    let handle = unsafe { crate::ffi::CreateMutexW(std::ptr::null_mut(), 0, wname.as_ptr()) };
+    if handle.is_null() {
+        return Err(format!(
+            "无法创建管理端全局锁 '{}': {}",
+            name,
+            std::io::Error::last_os_error()
+        ));
+    }
+    let last = unsafe { session_launcher::win::GetLastError() };
+    if last == ERROR_ALREADY_EXISTS {
+        unsafe {
+            session_launcher::win::CloseHandle(handle);
+        }
+        return Err(format!(
+            "已有另一个管理端在运行：该安装目录的全局锁 '{}' 已被占用，请关闭其他管理端。",
+            name
+        ));
+    }
+    Ok(WriterLock {
+        handle,
+        name: name.to_string(),
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -574,12 +615,18 @@ mod tests {
     }
     #[test]
     fn exclusive_lock() {
-        let p = std::env::temp_dir().join(format!("elev-lock-{}.lck", std::process::id()));
-        let held = lock_at(&p).unwrap();
-        assert!(lock_at(&p).is_err());
+        let name = format!(
+            "Local\\ElevatorManager-Test-{}-{}",
+            std::process::id(),
+            now_unix()
+        );
+        let held = lock_named(&name).unwrap();
+        assert!(lock_named(&name).is_err());
         drop(held);
-        drop(lock_at(&p).unwrap());
-        fs::remove_file(p).unwrap();
+        let again = lock_named(&name).unwrap();
+        drop(again);
+        let again = lock_named(&name).unwrap();
+        drop(again);
     }
     #[test]
     fn referenced_admin_is_preserved() {

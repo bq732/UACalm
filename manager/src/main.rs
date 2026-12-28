@@ -43,25 +43,25 @@ use store::{Record, Store};
 const OVERVIEW_CARDS: [(&str, &str, &str, &str, bool, u8); 3] = [
     (
         "专用管理员账户",
-        "为指定用户管理白名单，使用独立的本地管理员账户和两个计划任务。",
+        "使用独立的本地管理员账户；新建记录时创建 1 条凭据任务，并共用本实例的全局 SYSTEM 任务。",
         "新建专用账户记录",
-        "双任务",
+        "1 条凭据任务",
         false,
         0,
     ),
     (
         "标准用户提权",
-        "名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行白名单程序。不建账户、不存密码。",
+        "名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行；不建账户、不存密码，共用全局 SYSTEM 任务。",
         "新建标准用户记录",
-        "单任务",
+        "无需任务",
         true,
         2,
     ),
     (
         "免打扰白名单",
-        "供已有管理员本人使用。只在本人登录时可用，无需保存账户密码。",
+        "供已有管理员本人使用；只在本人登录时可用，不保存密码，新建记录时创建 1 条免打扰任务。",
         "新建免打扰记录",
-        "单任务",
+        "1 条免打扰任务",
         true,
         1,
     ),
@@ -270,7 +270,7 @@ struct App {
     watch: ops::Watch,
     environment: environment::Environment,
     policy_cache: std::collections::HashMap<String, ops::PolicyEdit>,
-    writer: Option<std::fs::File>,
+    writer: Option<store::WriterLock>,
     diag: diagnostics::Diagnostics,
     page: usize,
     filter: String,
@@ -342,12 +342,12 @@ impl App {
                 self.local_users = ops::list_local_users();
                 match ops::ensure_global_game_task() {
                     Ok(true) => self.notify(&format!(
-                        "已自动创建全局 SYSTEM 启动任务 {}。",
+                        "已自动创建全局 SYSTEM 任务 {}。",
                         store::global_game_task()
                     )),
                     Ok(false) => {}
                     Err(e) => self.warn(&format!(
-                        "自动创建全局 SYSTEM 启动任务 {} 失败：{}",
+                        "自动创建全局 SYSTEM 任务 {} 失败：{}",
                         store::global_game_task(),
                         e
                     )),
@@ -427,10 +427,14 @@ impl App {
                         }else{
                             ui.label(op.summary());
                             if *op==Maintenance::Rebuild && !r.interactive() && !r.standard() && !r.admin_created_by_tool{
-                                ui.label("需要重建计划任务，请输入该账户当前密码。密码只用于本次操作。");
+                                ui.label("需要重建凭据任务和本实例的全局 SYSTEM 任务，请输入该账户当前密码。密码只用于本次操作。");
                                 password_input(ui,pw,"当前密码");allow=!pw.is_empty();
-                            }else if *op==Maintenance::Rebuild && (r.admin_created_by_tool || r.standard()){
-                                ui.label("将保留凭据任务并重建启动任务。");
+                            }else if *op==Maintenance::Rebuild && r.admin_created_by_tool {
+                                ui.label("将保留凭据任务并重建本实例的全局 SYSTEM 任务。");
+                            }else if *op==Maintenance::Rebuild && r.standard(){
+                                ui.label("标准用户提权模式没有独立凭据任务；将重建本实例的全局 SYSTEM 任务。");
+                            }else if *op==Maintenance::Rebuild && r.interactive(){
+                                ui.label("将重建该记录的免打扰任务。");
                             }
                         }
                     }else{allow=false;}
@@ -445,7 +449,7 @@ impl App {
                 }
                 Confirm::ClearGlobalTask=>{
                     ui.strong(store::global_game_task());
-                    ui.label("删除所有存储密码 / 标准用户提权记录共用的 SYSTEM 计划任务。该任务独立于记录：删除记录不会删除它，删除它也不会改动任何记录、账户或启动凭证。");
+                    ui.label("删除本实例所有专用管理员账户 / 标准用户提权记录共用的 SYSTEM 计划任务。该任务独立于记录：删除记录不会删除它，删除它也不会改动任何记录、账户或启动凭证。");
                     ui.colored_label(pal.red,"删除后，现有相关记录在下次启动管理端（会自动重建）或执行“全面修复”前将无法启动。");
                 }
             }
@@ -805,7 +809,7 @@ impl App {
                         {
                             surface(&cols[i]).show(&mut cols[i], |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.set_min_height(190.);
+                                ui.set_min_height(222.);
                                 ui.horizontal(|ui| {
                                     if HAS_ICONS.get()==Some(&true){
                                         let glyph = match i { 0 => "\u{E77B}", 1 => "\u{E8D7}", _ => "\u{E945}" };
@@ -816,9 +820,6 @@ impl App {
                                 ui.add_space(3.);
                                 ui.label(RichText::new(*label).size(19.).strong());
                                 ui.label(RichText::new(*desc).color(pal.mute).size(14.));
-                                if *mode == 2 {
-                                    ui.label(RichText::new(DPAPI_WARNING).color(pal.red).size(12.5));
-                                }
                                 ui.add_space(6.);
                                 if ui.horizontal(|ui| primary(ui, action)).inner {
                                     self.navigate(Destination::New(*mode),&ctx);
@@ -826,6 +827,11 @@ impl App {
                             });
                         }
                     });
+                    ui.add_space(2.);
+                    ui.add(
+                        egui::Label::new(RichText::new(DPAPI_WARNING).color(pal.red).size(13.))
+                            .wrap(),
+                    );
                     ui.add_space(4.);
                     surface(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -838,12 +844,12 @@ impl App {
                     surface(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui|{
-                            ui.strong("全局 SYSTEM 启动任务（本实例）");
+                            ui.strong("全局 SYSTEM 任务（本实例）");
                             ui.colored_label(pal.mute, store::global_game_task());
                         });
-                        muted(ui, "本实例所有存储密码 / 标准用户提权记录共用这一条任务；任务名含程序目录哈希，不同实例互不影响且并行运行。它独立于记录：删除记录不会删除它；软件启动时若不存在会自动创建。");
+                        muted(ui, "本实例所有专用管理员账户 / 标准用户提权记录共用这一条任务；任务名含程序目录哈希，不同实例互不影响且并行运行。它独立于记录：删除记录不会删除它；软件启动时若不存在会自动创建。");
                         ui.add_space(4.);
-                        if ui.button(RichText::new("删除全局 SYSTEM 启动任务…").color(pal.red)).clicked() {
+                        if ui.button(RichText::new("删除全局 SYSTEM 任务…").color(pal.red)).clicked() {
                             self.confirm = Some(Confirm::ClearGlobalTask);
                         }
                     });
@@ -880,12 +886,12 @@ impl App {
                         if rec.interactive() {
                             ui.label(format!("  • 免打扰计划任务 ({})", rec.game_task));
                         } else if rec.standard() {
-                            ui.label("  • 标准用户提权模式不单独建任务；全局启动任务与记录无关，不会被删除");
+                            ui.label("  • 标准用户提权模式无独立任务；全局 SYSTEM 任务与记录无关，不会被删除");
                         } else {
                             ui.label(format!(
-                                "  • 凭据任务 ({})；全局启动任务与记录无关，不会被删除",
-                                rec.helper_task
-                            ));
+                            "  • 凭据任务 ({})；全局 SYSTEM 任务与记录无关，不会被删除",
+                            rec.helper_task
+                        ));
                             ui.label("  • 桌面 winsta0/default 上该账户的 ACE（若无其它记录引用）");
                         }
                         ui.label("  • 记录目录中的全部文件，以及启动凭证文件（runtime\\keys\\<记录名>.key）");
@@ -995,7 +1001,7 @@ impl App {
                         if tab(ui,"标准用户提权",form.standard){form.standard=true;form.interactive=false;}
                         if tab(ui,"免打扰白名单",form.interactive){form.interactive=true;form.standard=false;}
                     });
-                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码。"}else if form.standard{"名单内的标准用户运行白名单程序时，以本人身份获得一次性管理员令牌；不建账户、不存密码。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存。"});
+                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码；新建记录时创建 1 条免打扰任务。"}else if form.standard{"名单内的标准用户运行白名单程序时，以本人身份获得一次性管理员令牌；不建账户、不存密码，无需新建任务（共用本实例的全局 SYSTEM 任务）。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存；新建记录时创建 1 条凭据任务，并共用本实例的全局 SYSTEM 任务。"});
                     if form.standard {
                         ui.colored_label(palette(ui).red, DPAPI_WARNING);
                     }});
@@ -1004,7 +1010,7 @@ impl App {
                         form.existing_pw.zeroize();
                         form.policy=Default::default();
                         ui.label("不需要管理员账户");
-                        muted(ui,"运行时把 Administrators 与登录 SID 加入登录用户本人的一次性 S4U 登录令牌，再以该令牌启动目标；不创建账户、不改密码、不改账户组。请填写本机标准用户账户（本地账户）。");
+                        muted(ui,"运行时把 Administrators 与登录 SID 加入登录用户本人的一次性 S4U 登录令牌，再以该令牌启动目标；不创建账户、不改密码、不改账户组。无需填写管理员账户，请在下方“可提权用户”中填写本机标准用户账户（本地账户）。");
                     } else if form.interactive {
                         form.existing_pw.zeroize();
                         form.policy=Default::default();
@@ -1042,7 +1048,7 @@ impl App {
                                 ui.label("现有密码");
                                 password_input(ui,&mut form.existing_pw,"必填，不会重置密码");
                             });
-                            muted(ui,"只使用当前密码创建任务。登录设置在创建记录时生效。");
+                            muted(ui,"只使用当前密码创建 1 条凭据任务。登录设置在创建记录时生效。");
                             form.policy.show(ui,&form.admin_account,None,true,&self.store);
                         }
                     }});
@@ -1124,7 +1130,7 @@ impl App {
                         self.select(rec.id.clone());
                         self.page = 1;
                         self.notify(&format!(
-                            "已创建「{}」。请在「启动目标」中添加程序或快捷方式。",
+                            "已创建「{}」。请将程序或快捷方式放入「启动目标」文件夹。",
                             rec.name
                         ));
                     }
@@ -1244,7 +1250,7 @@ impl App {
             if self.page==0{
             title(ui,"账户与授权",if revoke {"维护未完成。此时只能移除已删除或同名重建的用户，请保留其余用户的顺序。"}
                 else if rec.interactive() {"此记录仅供指定的管理员本人使用。"}
-                else if rec.standard() {"名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行启动目标；不创建账户、不改密码。"}
+                else if rec.standard() {"名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行启动目标；不创建账户、不改密码，无独立凭据任务。"}
                 else {"账户策略会影响此账户的所有登录。更改只在保存后生效。"});
             field(ui,"记录名称",|ui|{ui.add_enabled(editable,egui::TextEdit::singleline(&mut edit.name).desired_width(320.0)).on_hover_text("保存后将同步重命名记录文件夹");});
                 ui.separator();
@@ -1339,8 +1345,15 @@ impl App {
                 detail(ui,"共用运行目录",store::runtime_root().display().to_string());
                 detail(ui,"启动凭证",rec.key_path().display().to_string());
                 ui.separator();
-                detail(ui,"启动任务",&rec.game_task);
-                if !rec.interactive() && !rec.standard(){ui.separator();detail(ui,"凭据任务",&rec.helper_task);}
+                if rec.interactive() {
+                    detail(ui,"免打扰任务",&rec.game_task);
+                } else {
+                    detail(ui,"全局 SYSTEM 任务",&rec.game_task);
+                }
+                if rec.is_password() {
+                    ui.separator();
+                    detail(ui,"凭据任务",&rec.helper_task);
+                }
                 ui.separator();
                 if rec.standard() {
                     detail(ui,"可提权 SID",rec.allowed_sids.join(", "));
@@ -1598,6 +1611,41 @@ mod ui_tests {
             assert!(visible_rect("启动管理").bottom() < heading.top());
             assert!(heading.bottom() < first.top() && first.right() < second.left());
             assert!(first.right() < standard.left() && standard.right() < second.left());
+        }
+    }
+
+    #[test]
+    fn overview_cards_have_equal_height() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        setup_fonts(&ctx);
+        let mut app = App::empty();
+        let card = theme::colors(false).card;
+        for (width, height) in [(900., 560.), (1200., 780.), (1440., 900.)] {
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            out.textures_delta.clear();
+            let heights: Vec<f32> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == card && r.rect.height() > 180. => {
+                        Some(r.rect.height())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(heights.len(), 3, "mode cards at {width}x{height}: {heights:?}");
+            assert!(
+                heights.iter().all(|h| (h - heights[0]).abs() < 0.5),
+                "unequal card heights at {width}x{height}: {heights:?}"
+            );
         }
     }
 
