@@ -95,6 +95,13 @@ impl Record {
     pub fn interactive(&self) -> bool {
         self.mode.eq_ignore_ascii_case("interactive")
     }
+
+    /// Third mode: standard-user elevation. A SYSTEM task runs SessionLauncher, which
+    /// S4U-logs-on the active session's user (must be in allowed_sids) with Administrators
+    /// added to that one-off token. No admin account, no stored password, no helper task.
+    pub fn standard(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("standard")
+    }
     pub fn record_dir(&self) -> PathBuf {
         records_dir().join(&self.name)
     }
@@ -115,6 +122,11 @@ impl Record {
                 "password".to_string()
             } else {
                 self.mode.clone()
+            },
+            allowed_sids: if self.standard() {
+                self.allowed_sids.clone()
+            } else {
+                Vec::new()
             },
         }
     }
@@ -230,6 +242,34 @@ impl Store {
                 && id.len() <= 32
                 && id.starts_with('r')
                 && id[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            let standard = rec.standard();
+            if standard {
+                let ok = rec.helper_task.is_empty()
+                    && !rec.admin_created_by_tool
+                    && rec.admin_account.is_empty()
+                    && rec.admin_sid.is_empty()
+                    && !rec.allowed_users.is_empty()
+                    && rec.allowed_sids.len() == rec.allowed_users.len()
+                    && rec.allowed_sids.iter().all(|s| sid_ok(s))
+                    && rec.allowed_users.iter().all(|u| valid_account(u))
+                    && rec.pending != "密码轮换"
+                    && !rec.pending.starts_with("密码轮换/");
+                if !good_id
+                    || !ids.insert(id.to_ascii_lowercase())
+                    || game != rec.game_task
+                    || !ok
+                    || !(matches!(
+                        rec.pending.as_str(),
+                        "" | "创建" | "删除" | "更新" | "修复" | "任务重建"
+                    ))
+                {
+                    return Err(format!(
+                        "记录 {:?} 的标识、模式、账户或任务字段异常，拒绝写入",
+                        id
+                    ));
+                }
+                continue;
+            }
             if !good_id
                 || !ids.insert(id.to_ascii_lowercase())
                 || game != rec.game_task
@@ -303,7 +343,9 @@ impl Store {
             .map(|i| self.records[i].admin_sid.as_str())
             .unwrap_or("");
         self.records.iter().filter(move |r| {
-            r.id != except_id
+            !account.is_empty()
+                && r.id != except_id
+                && !r.standard()
                 && (r.admin_account.eq_ignore_ascii_case(account)
                     || r.allowed_users
                         .iter()

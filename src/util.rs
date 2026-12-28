@@ -535,6 +535,41 @@ pub fn token_is_elevated(token: HANDLE) -> bool {
     }
 }
 
+/// Raw SID bytes of the token's logon SID (SE_GROUP_LOGON_ID group).
+pub fn token_logon_sid_bytes(token: HANDLE) -> Option<Vec<u8>> {
+    unsafe {
+        let mut len = 0u32;
+        GetTokenInformation(token, TOKEN_GROUPS_CLASS, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0usize; (len as usize + 7) / 8];
+        if GetTokenInformation(
+            token,
+            TOKEN_GROUPS_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            len,
+            &mut len,
+        ) == 0
+        {
+            return None;
+        }
+        let base = buf.as_ptr() as *const u8;
+        let count = *(base as *const u32) as usize;
+        let groups = base.add(8) as *const SID_AND_ATTRIBUTES;
+        for i in 0..count {
+            let g = *groups.add(i);
+            if (g.Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID && !g.Sid.is_null() {
+                let n = GetLengthSid(g.Sid) as usize;
+                if n > 0 {
+                    return Some(std::slice::from_raw_parts(g.Sid as *const u8, n).to_vec());
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The logon SID (SE_GROUP_LOGON_ID group, "S-1-5-5-X-...") of the token.
 pub fn token_logon_sid_string(token: HANDLE) -> Option<String> {
     unsafe {

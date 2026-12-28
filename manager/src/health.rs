@@ -58,7 +58,7 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
 }
 pub fn repair_plan(rec: &Record) -> Result<Maintenance, String> {
     let mut rebuild = rec.pending == "任务重建";
-    if !rec.interactive() {
+    if !rec.interactive() && !rec.standard() {
         if let Some(reason) = definition_issue(rec, true)? {
             if rec.admin_created_by_tool {
                 return Err(format!(
@@ -125,7 +125,8 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
                     && c.admin_account.eq_ignore_ascii_case(&record.admin_account)
                     && c.helper_task == record.helper_task
                     && c.game_task == record.game_task
-                    && c.mode.eq_ignore_ascii_case(&record.mode);
+                    && c.mode.eq_ignore_ascii_case(&record.mode)
+                    && (!record.standard() || c.allowed_sids == record.allowed_sids);
                 push(
                     same,
                     if same {
@@ -151,6 +152,20 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         }
     }
 
+    if record.standard() {
+        push(
+            true,
+            "标准用户提权模式：以登录用户自身的一次性管理员令牌运行（不创建/不改动任何账户）".into(),
+        );
+        let sids = identity::users(&record.allowed_users);
+        match sids {
+            Ok(list) if list == record.allowed_sids => {
+                push(true, "可提权用户 SID 与名单一致".into())
+            }
+            Ok(_) => push(false, "可提权用户的 SID 已变化，请重新保存或撤销授权".into()),
+            Err(e) => push(false, format!("可提权用户异常：{}", e)),
+        }
+    } else {
     match accounts::query(&record.admin_account) {
         Ok((exists, enabled, is_admin)) => {
             push(
@@ -208,6 +223,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         }
         Err(e) => push(false, format!("查询管理员账户失败: {}", e)),
     }
+    }
 
     // tasks
     match identity::check(record) {
@@ -218,7 +234,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         push(false, format!("{}尚未完成", record.pending))
     }
     for helper in [false, true] {
-        if helper && record.interactive() {
+        if helper && (record.interactive() || record.standard()) {
             continue;
         }
         let label = if helper {

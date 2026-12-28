@@ -74,7 +74,7 @@ pub(super) fn inspect(rec: &Record) -> Result<LoginPolicy, String> {
 }
 
 pub(super) fn validate(rec: &Record, edit: &PolicyEdit) -> Result<(), String> {
-    if rec.interactive() || edit.sid != rec.admin_sid || edit.sid.is_empty() {
+    if rec.interactive() || rec.standard() || edit.sid != rec.admin_sid || edit.sid.is_empty() {
         return Err("登录策略与当前账户不匹配，请重新选择账户。".into());
     }
     if !edit.dirty() {

@@ -392,4 +392,168 @@ extern "system" {
         ppSessionInfo: *mut *mut WTS_SESSION_INFOW,
         pCount: *mut DWORD,
     ) -> BOOL;
+    pub fn WTSQueryUserToken(SessionId: DWORD, phToken: *mut HANDLE) -> BOOL;
 }
+
+// --- standard-user elevation (S4U logon with Administrators added) --------
+pub const SE_PRIVILEGE_ENABLED: DWORD = 0x0000_0002;
+pub const SE_GROUP_MANDATORY: DWORD = 0x0000_0001;
+pub const SE_GROUP_ENABLED_BY_DEFAULT: DWORD = 0x0000_0002;
+pub const SE_GROUP_ENABLED: DWORD = 0x0000_0004;
+pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
+pub const TOKEN_ADJUST_DEFAULT: DWORD = 0x0080;
+pub const TOKEN_ADJUST_SESSIONID: DWORD = 0x0100;
+pub const TOKEN_ASSIGN_PRIMARY: DWORD = 0x0001;
+pub const TOKEN_ELEVATION_TYPE_CLASS: u32 = 18;
+pub const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
+pub const TOKEN_ELEVATION_TYPE_LIMITED: i32 = 3;
+pub const SECURITY_LOGON_TYPE_INTERACTIVE: i32 = 2;
+pub const SECURITY_LOGON_TYPE_NETWORK: i32 = 3;
+pub const SECURITY_LOGON_TYPE_BATCH: i32 = 4;
+pub const WIN_BUILTIN_ADMINISTRATORS_RID: u32 = 26; // WinBuiltinAdministratorsSid
+pub const WIN_INTERACTIVE_RID: u32 = 4; // WinInteractiveSid
+pub const ERROR_NOT_ALL_ASSIGNED: DWORD = 1300;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LUID {
+    pub LowPart: u32,
+    pub HighPart: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LUID_AND_ATTRIBUTES {
+    pub Luid: LUID,
+    pub Attributes: DWORD,
+}
+
+#[repr(C)]
+pub struct TOKEN_PRIVILEGES {
+    pub PrivilegeCount: DWORD,
+    pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+}
+
+#[repr(C)]
+pub struct LSA_STRING {
+    pub Length: u16,
+    pub MaximumLength: u16,
+    pub Buffer: *mut u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LSA_UNICODE_STRING {
+    pub Length: u16,
+    pub MaximumLength: u16,
+    pub Buffer: *mut u16,
+}
+
+#[repr(C)]
+pub struct MSV1_0_S4U_LOGON {
+    pub MessageType: u32, // MsV1_0S4ULogon = 12
+    pub Flags: u32,
+    pub UserPrincipalName: LSA_UNICODE_STRING,
+    pub DomainName: LSA_UNICODE_STRING,
+}
+
+#[repr(C)]
+pub struct KERB_S4U_LOGON {
+    pub MessageType: u32, // KerbS4ULogon = 12
+    pub Flags: u32,
+    pub ClientUpn: LSA_UNICODE_STRING,
+    pub ClientRealm: LSA_UNICODE_STRING,
+}
+
+#[repr(C)]
+pub struct TOKEN_SOURCE {
+    pub SourceName: [i8; 8],
+    pub SourceIdentifier: LUID,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QUOTA_LIMITS {
+    pub PagedPoolLimit: usize,
+    pub NonPagedPoolLimit: usize,
+    pub MinimumWorkingSetSize: usize,
+    pub MaximumWorkingSetSize: usize,
+    pub PagefileLimit: usize,
+    pub TimeLimit: i64,
+}
+
+#[repr(C)]
+pub struct TOKEN_LINKED_TOKEN {
+    pub LinkedToken: HANDLE,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetLastError() -> DWORD;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn AdjustTokenPrivileges(
+        TokenHandle: HANDLE,
+        DisableAllPrivileges: BOOL,
+        NewState: *const TOKEN_PRIVILEGES,
+        BufferLength: DWORD,
+        PreviousState: *mut c_void,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
+    pub fn LookupPrivilegeValueW(
+        lpSystemName: LPCWSTR,
+        lpName: LPCWSTR,
+        lpLuid: *mut LUID,
+    ) -> BOOL;
+    pub fn AllocateLocallyUniqueId(Luid: *mut LUID) -> BOOL;
+    pub fn CreateWellKnownSid(
+        WellKnownSidType: u32,
+        DomainSid: PSID,
+        pSid: PSID,
+        cbSid: *mut DWORD,
+    ) -> BOOL;
+    pub fn LsaRegisterLogonProcess(
+        LogonProcessName: *const LSA_STRING,
+        LsaHandle: *mut HANDLE,
+        SecurityMode: *mut u32,
+    ) -> i32;
+    pub fn LsaDeregisterLogonProcess(LsaHandle: HANDLE) -> i32;
+    pub fn LsaLookupAuthenticationPackage(
+        LsaHandle: HANDLE,
+        PackageName: *const LSA_STRING,
+        AuthenticationPackage: *mut u32,
+    ) -> i32;
+    pub fn LsaLogonUser(
+        LsaHandle: HANDLE,
+        OriginName: *const LSA_STRING,
+        LogonType: i32,
+        AuthenticationPackage: u32,
+        AuthenticationInformation: *mut c_void,
+        AuthenticationInformationLength: u32,
+        LocalGroups: *mut c_void,
+        SourceContext: *const TOKEN_SOURCE,
+        ProfileBuffer: *mut *mut c_void,
+        ProfileBufferLength: *mut u32,
+        LogonId: *mut LUID,
+        Token: *mut HANDLE,
+        Quotas: *mut QUOTA_LIMITS,
+        SubStatus: *mut i32,
+    ) -> i32;
+    pub fn LsaFreeReturnBuffer(Buffer: *mut c_void) -> i32;
+    pub fn LsaNtStatusToWinError(Status: i32) -> u32;
+}
+
+#[link(name = "secur32")]
+extern "system" {
+    pub fn TranslateNameW(
+        lpAccountName: LPCWSTR,
+        AccountNameFormat: u32,
+        DesiredNameFormat: u32,
+        lpTranslatedName: *mut u16,
+        pnSize: *mut DWORD,
+    ) -> BOOL;
+}
+pub const NAME_SAM_COMPATIBLE: u32 = 2;
+pub const NAME_USER_PRINCIPAL: u32 = 10;

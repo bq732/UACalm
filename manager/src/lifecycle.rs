@@ -9,6 +9,8 @@ pub struct CreateRequest {
     pub create_new_admin: bool,
     /// true = 免打扰白名单 (interactive self-elevation, single task, no new account)
     pub interactive: bool,
+    /// true = 标准用户提权模式 (SYSTEM task + one-off S4U admin token for the allowed user)
+    pub standard: bool,
     pub admin_account: String,
     /// Required for an existing account in password mode. Never reset it.
     pub existing_password: Option<zeroize::Zeroizing<String>>,
@@ -69,7 +71,7 @@ fn set_new_account_policy(rec: &Record, initial: LoginPolicy) -> Result<(), Stri
 
 fn task_names_for(rec: &Record) -> Vec<&str> {
     let mut names = vec![rec.game_task.as_str()];
-    if !rec.interactive() {
+    if !rec.interactive() && !rec.standard() {
         names.push(rec.helper_task.as_str())
     }
     names
@@ -114,7 +116,10 @@ pub fn new_account_error(name: &str) -> Option<&'static str> {
     }
 }
 pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, String> {
-    if req.create_new_admin && !req.interactive {
+    if req.interactive && req.standard {
+        return Err("模式选项冲突".into());
+    }
+    if req.create_new_admin && !req.interactive && !req.standard {
         if let Some(message) = new_account_error(&req.admin_account) {
             return Err(message.into());
         }
@@ -123,8 +128,13 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         return Err(reason.into());
     }
     let name = req.name;
-    let admin = req.admin_account.trim().to_string();
-    if admin.is_empty() || admin.contains(['\\', '/', '"']) {
+    let standard = req.standard;
+    let admin = if standard {
+        String::new()
+    } else {
+        req.admin_account.trim().to_string()
+    };
+    if !standard && (admin.is_empty() || admin.contains(['\\', '/', '"'])) {
         return Err("管理员账户名不合法".to_string());
     }
     ensure_layout()?;
@@ -140,9 +150,12 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
             .filter(|s| !s.is_empty())
             .collect()
     };
+    if standard && allowed_users.is_empty() {
+        return Err("请填写可提权用户（使用本记录的标准用户账户）".into());
+    }
     let id = store::new_record_id(store);
     let (helper_task_name, game_task) = store::task_names(&id);
-    let helper_task = if interactive {
+    let helper_task = if interactive || standard {
         String::new()
     } else {
         helper_task_name.clone()
@@ -156,7 +169,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         name: name.clone(),
         rename_to: String::new(),
         admin_account: admin.clone(),
-        admin_created_by_tool: if interactive {
+        admin_created_by_tool: if interactive || standard {
             false
         } else {
             req.create_new_admin
@@ -166,6 +179,8 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         game_task: game_task.clone(),
         mode: if interactive {
             "interactive".to_string()
+        } else if standard {
+            "standard".to_string()
         } else {
             "password".to_string()
         },
@@ -183,6 +198,20 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
     }
     // ---- admin account + password (password mode only) ----
     let is_new = record.admin_created_by_tool;
+    if standard {
+        // Standard-user elevation: no admin account is created or touched. Every allowed
+        // user must be an existing, enabled account (usually a standard user).
+        for u in &allowed_users {
+            let (ex, en, _is_admin) = accounts::query(u)?;
+            if !(ex && en) {
+                return Err(format!("可提权用户 {} 不存在或已被禁用", u));
+            }
+        }
+        record.allowed_sids = identity::users(&allowed_users)?;
+        if record.allowed_sids.len() != record.allowed_users.len() {
+            return Err("可提权用户解析失败".into());
+        }
+    } else {
     let (exists, enabled, is_admin) = accounts::query(&admin)?;
     if is_new {
         if exists {
@@ -202,6 +231,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         if let Some(edit) = req.policy.as_ref() {
             login_policy::validate(&record, edit)?;
         }
+    }
     }
     for task in task_names_for(&record) {
         if tscom::task_exists(task)? {
@@ -245,17 +275,19 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         if interactive {
             register_interactive_task(&record)?;
         } else {
-            register_helper_task(
-                &record,
-                require_password(password.as_ref().map(|p| p.as_str()))?,
-            )?;
-            registered.push(helper_task.as_str());
-            lock_task_acl(&record.helper_task, &[])?;
+            if !standard {
+                register_helper_task(
+                    &record,
+                    require_password(password.as_ref().map(|p| p.as_str()))?,
+                )?;
+                registered.push(helper_task.as_str());
+                lock_task_acl(&record.helper_task, &[])?;
+            }
             register_game_task(&record)?;
         }
         registered.insert(0, game_task.as_str());
         apply_game_task_acl(&record, &record.allowed_sids)?;
-        if !is_new && !interactive {
+        if !is_new && !interactive && !standard {
             if let Some(edit) = req.policy.as_ref() {
                 undo.apply(&record, edit)?;
             }
@@ -401,6 +433,10 @@ pub fn update_record(
         if acl {
             attempted.acl = true;
             apply_game_task_acl(&rec, &rec.allowed_sids)?;
+            if rec.standard() {
+                attempted.ini = true;
+                write_ini(&rec)?;
+            }
         }
         if let Some(edit) = &edit {
             let mut checkpoint = pending.clone();
@@ -431,14 +467,20 @@ pub fn update_record(
 #[derive(Default)]
 struct Attempted {
     acl: bool,
+    ini: bool,
     policy: login_policy::Undo,
     moved: Option<Record>,
 }
-fn restore_update(old: &Record, Attempted { acl, policy, moved }: Attempted) -> Result<(), String> {
+fn restore_update(old: &Record, Attempted { acl, ini, policy, moved }: Attempted) -> Result<(), String> {
     let mut errs = vec![];
     if acl {
         if let Err(e) = apply_game_task_acl(old, &old.allowed_sids) {
             errs.push(e)
+        }
+    }
+    if ini {
+        if let Err(e) = write_ini(old) {
+            errs.push(e);
         }
     }
     if let Err(e) = policy.rollback(old) {
@@ -539,11 +581,16 @@ pub fn maintain(
     ensure_layout()?;
     check_paths(&rec)?;
     identity::check(&rec)?;
-    if accounts::query(&rec.admin_account)? != (true, true, true) {
-        return Err("需要启用的管理员账户".into());
+    if op == Rotate && rec.standard() {
+        return Err("标准用户提权模式不保存密码，没有可轮换的凭据".into());
     }
-    if !rec.interactive() && accounts::is_microsoft_account(&rec.admin_account)? {
-        return Err("非本地账户，已阻止操作".into());
+    if !rec.interactive() && !rec.standard() {
+        if accounts::query(&rec.admin_account)? != (true, true, true) {
+            return Err("需要启用的管理员账户".into());
+        }
+        if accounts::is_microsoft_account(&rec.admin_account)? {
+            return Err("非本地账户，已阻止操作".into());
+        }
     }
     if op == Rotate {
         if util::current_account_name()
@@ -561,7 +608,7 @@ pub fn maintain(
             return Err("凭据任务仍存在，请重试全面修复，无需轮换密码".into());
         }
     }
-    if op == Rebuild && !rec.interactive() {
+    if op == Rebuild && !rec.interactive() && !rec.standard() {
         if rec.admin_created_by_tool {
             if !tscom::task_exists(&rec.helper_task)? {
                 return Err("凭据任务不存在，请先执行专用账户密码轮换".into());
@@ -586,7 +633,7 @@ pub fn maintain(
     // A repair always observes Windows. Even interrupted older versions
     // cannot replay stale per-record settings over this shared account.
     let interrupted_policy = rec.pending == "策略更新";
-    if matches!(op, Repair | Rebuild) && !rec.interactive() {
+    if matches!(op, Repair | Rebuild) && !rec.interactive() && !rec.standard() {
         if (rec.admin_created_by_tool || interrupted_policy)
             && util::current_account_name()
                 .and_then(|n| accounts::account_sid(&n).ok())
@@ -630,6 +677,8 @@ pub fn maintain(
     if op == Rebuild {
         if rec.interactive() {
             register_interactive_task(&rec)?
+        } else if rec.standard() {
+            register_game_task(&rec)?;
         } else {
             if !rec.admin_created_by_tool {
                 register_helper_task(&rec, password)?;
@@ -639,7 +688,7 @@ pub fn maintain(
         }
     }
     if matches!(op, Repair | Rebuild) {
-        if !rec.interactive() && (op != Rebuild || rec.admin_created_by_tool) {
+        if !rec.interactive() && !rec.standard() && (op != Rebuild || rec.admin_created_by_tool) {
             lock_task_acl(&rec.helper_task, &[])?;
         }
         apply_game_task_acl(&rec, &rec.allowed_sids)?;
@@ -671,18 +720,23 @@ pub fn delete_record(
     if rec.record_dir().try_exists().map_err(|e| e.to_string())? && !creating && !retry {
         verify_directory_owner(&rec)?;
     }
-    let refs = store.ref_count_admin_except(&rec.admin_account, &rec.id);
+    let standard = rec.standard();
+    let refs = if standard {
+        0
+    } else {
+        store.ref_count_admin_except(&rec.admin_account, &rec.id)
+    };
     if rec.admin_created_by_tool && refs > 0 {
         return Err(format!(
             "专用账户仍被 {refs} 条记录引用，请先解除引用。已保留归属记录和账户"
         ));
     }
-    let present = accounts::query(&rec.admin_account)?.0;
+    let present = !standard && accounts::query(&rec.admin_account)?.0;
     if present {
         identity::admin(&rec)?;
     } else if !rec.admin_sid.is_empty() {
         accounts::confirm_local_sid_absent(&rec.admin_sid)?;
-    } else if !retry && !creating {
+    } else if !retry && !creating && !standard {
         return Err("缺少账户 SID，无法核对".into());
     }
     let owned = rec.admin_created_by_tool && refs == 0 && !rec.admin_sid.is_empty();
@@ -704,7 +758,7 @@ pub fn delete_record(
         tscom::task_exists,
         tscom::delete_task,
     )?;
-    if !rec.interactive() && refs == 0 && !rec.admin_sid.is_empty() {
+    if !rec.interactive() && !standard && refs == 0 && !rec.admin_sid.is_empty() {
         desktop_remove_sid_ace(&rec.admin_sid)?;
     }
     accounts::remove_dir_tree_no_follow(&rec.record_dir())?;
@@ -725,6 +779,8 @@ pub fn delete_record(
             msgs.push("已确认用户资料清理完成".into());
         }
         msgs.push("已确认专用账户不存在".into())
+    } else if standard {
+        msgs.push("标准用户提权模式不涉及账户，未改动任何账户".into())
     } else {
         msgs.push("已保留已有账户及其当前登录策略".into())
     }

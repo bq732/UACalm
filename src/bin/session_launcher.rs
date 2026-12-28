@@ -166,6 +166,10 @@ fn main() {
     let Some((target_path, rel, spec)) = parse_request(&positional) else {
         return;
     };
+    if cfg.is_standard() {
+        run_standard(&cfg, &spec, &rel, &target_path);
+        return;
+    }
     let cur_sess = current_session_id();
     let active = active_user_session();
     log(&format!(
@@ -986,6 +990,522 @@ fn spawn_as_self(spec: &LaunchSpec) -> Result<u32, String> {
         return Err(format!("CreateProcess failed: {}", err));
     }
     Ok(pid)
+}
+
+// ---------------------------------------------------------------------------
+// Standard-user elevation mode: the SYSTEM task starts this exe, which performs an
+// S4U logon of the active session's user with Administrators added to that one token
+// (SeTcbPrivilege), then starts the validated target with the token's full (linked)
+// elevation token in the same session. No admin account, password or helper task.
+// ---------------------------------------------------------------------------
+
+struct StandardSession {
+    session: u32,
+    account: AccountName,
+    logon_sid: Vec<u8>,
+}
+
+fn enable_privilege(name: &str) -> Result<(), String> {
+    unsafe {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut tok,
+        ) == 0
+        {
+            return Err(format!("OpenProcessToken failed: {}", last_error_string()));
+        }
+        let wname = to_wide(name);
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(std::ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+            let e = last_error_string();
+            CloseHandle(tok);
+            return Err(format!("LookupPrivilegeValueW('{}') failed: {}", name, e));
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        let err = win32_error_string(GetLastError());
+        CloseHandle(tok);
+        if ok == 0 {
+            return Err(format!("AdjustTokenPrivileges('{}') failed: {}", name, err));
+        }
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(format!("privilege '{}' is not held by this process", name));
+        }
+        Ok(())
+    }
+}
+
+/// Pick an active WTS session whose logged-on user is in `allowed`, preferring the console.
+/// Returns the user token's account, user SID and logon SID.
+fn standard_session(allowed: &[String]) -> Result<StandardSession, String> {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let mut candidates: Vec<u32> = Vec::new();
+    if has_logged_on_user(console) {
+        candidates.push(console);
+    }
+    unsafe {
+        let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: DWORD = 0;
+        if WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut info, &mut count) != 0 {
+            if !info.is_null() {
+                let list = std::slice::from_raw_parts(info, count as usize);
+                for s in list {
+                    if s.State == WTS_ACTIVE
+                        && s.SessionId != 0
+                        && !candidates.contains(&s.SessionId)
+                        && has_logged_on_user(s.SessionId)
+                    {
+                        candidates.push(s.SessionId);
+                    }
+                }
+                WTSFreeMemory(info as *mut c_void);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err("No active logged-on user session found.".into());
+    }
+    enable_privilege("SeTcbPrivilege")?;
+    let mut last = String::from("no eligible session");
+    for session in candidates {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if unsafe { WTSQueryUserToken(session, &mut tok) } == 0 || tok.is_null() {
+            last = format!(
+                "WTSQueryUserToken({}) failed: {}",
+                session,
+                last_error_string()
+            );
+            continue;
+        }
+        let sid = token_user_sid_string(tok);
+        let account = token_account_name(tok);
+        let logon = token_logon_sid_bytes(tok);
+        unsafe { CloseHandle(tok) };
+        let (Some(sid), Some(account), Some(logon_sid)) = (sid, account, logon) else {
+            last = format!("cannot read the logged-on account of session {}", session);
+            continue;
+        };
+        let allowed_now = allowed.iter().any(|s| s.eq_ignore_ascii_case(&sid));
+        if !allowed_now {
+            last = format!(
+                "the user of session {} ({}) is not in this record's allowed list",
+                session,
+                account.full()
+            );
+            continue;
+        }
+        return Ok(StandardSession {
+            session,
+            account,
+            logon_sid,
+        });
+    }
+    Err(last)
+}
+
+struct LsaHandle(HANDLE);
+impl Drop for LsaHandle {
+    fn drop(&mut self) {
+        unsafe {
+            LsaDeregisterLogonProcess(self.0);
+        }
+    }
+}
+
+fn nt_status_text(st: i32) -> String {
+    let code = unsafe { LsaNtStatusToWinError(st) };
+    format!("0x{:08X} ({})", st as u32, win32_error_string(code))
+}
+
+fn lsa_string(text: &[u8]) -> LSA_STRING {
+    LSA_STRING {
+        Length: text.len() as u16,
+        MaximumLength: text.len() as u16,
+        Buffer: text.as_ptr() as *mut u8,
+    }
+}
+
+fn lsa_connect() -> Result<LsaHandle, String> {
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut mode = 0u32;
+    let name = lsa_string(b"ElevatorManager");
+    let st = unsafe { LsaRegisterLogonProcess(&name, &mut handle, &mut mode) };
+    if st < 0 {
+        return Err(format!(
+            "LsaRegisterLogonProcess failed: {}",
+            nt_status_text(st)
+        ));
+    }
+    Ok(LsaHandle(handle))
+}
+
+fn lsa_package(lsa: &LsaHandle, name: &[u8]) -> Result<u32, String> {
+    let mut id = 0u32;
+    let s = lsa_string(name);
+    let st = unsafe { LsaLookupAuthenticationPackage(lsa.0, &s, &mut id) };
+    if st < 0 {
+        return Err(format!(
+            "LsaLookupAuthenticationPackage failed: {}",
+            nt_status_text(st)
+        ));
+    }
+    Ok(id)
+}
+
+/// S4U logon structure followed by its two UTF-16 strings, in one aligned buffer.
+/// MSV1_0_S4U_LOGON and KERB_S4U_LOGON share the same layout (type/flags/two strings).
+fn build_s4u(first: &str, second: &str) -> (Vec<u64>, usize) {
+    let a: Vec<u16> = first.encode_utf16().collect();
+    let b: Vec<u16> = second.encode_utf16().collect();
+    let header = size_of::<MSV1_0_S4U_LOGON>();
+    let len = header + (a.len() + b.len()) * 2;
+    let mut buf = vec![0u64; len.div_ceil(8)];
+    unsafe {
+        let base = buf.as_mut_ptr() as *mut u8;
+        let pa = base.add(header) as *mut u16;
+        std::ptr::copy_nonoverlapping(a.as_ptr(), pa, a.len());
+        let pb = pa.add(a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), pb, b.len());
+        let unicode = |p: *mut u16, n: usize| LSA_UNICODE_STRING {
+            Length: (n * 2) as u16,
+            MaximumLength: (n * 2) as u16,
+            Buffer: p,
+        };
+        let h = base as *mut MSV1_0_S4U_LOGON;
+        (*h).MessageType = 12; // MsV1_0S4ULogon / KerbS4ULogon
+        (*h).Flags = 0;
+        (*h).UserPrincipalName = unicode(pa, a.len());
+        (*h).DomainName = unicode(pb, b.len());
+    }
+    (buf, len)
+}
+
+/// `DOMAIN\name` as a user principal name, for the Kerberos S4U package.
+fn principal_name(acc: &AccountName) -> String {
+    let sam = to_wide(&acc.full());
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as DWORD;
+    let ok = unsafe {
+        TranslateNameW(
+            sam.as_ptr(),
+            NAME_SAM_COMPATIBLE,
+            NAME_USER_PRINCIPAL,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if ok != 0 && len > 1 {
+        from_wide_ptr(buf.as_ptr())
+    } else {
+        format!("{}@{}", acc.name, acc.domain)
+    }
+}
+
+/// TOKEN_GROUPS buffer for LsaLogonUser's LocalGroups (entries begin at offset 8 on x64).
+fn token_groups_buf(groups: &[(PSID, u32)]) -> Vec<u64> {
+    let len = 8 + groups.len() * size_of::<SID_AND_ATTRIBUTES>();
+    let mut buf = vec![0u64; len.div_ceil(8)];
+    unsafe {
+        let base = buf.as_mut_ptr() as *mut u8;
+        *(base as *mut u32) = groups.len() as u32;
+        let entries = base.add(8) as *mut SID_AND_ATTRIBUTES;
+        for (i, (sid, attributes)) in groups.iter().enumerate() {
+            *entries.add(i) = SID_AND_ATTRIBUTES {
+                Sid: *sid,
+                Attributes: *attributes,
+            };
+        }
+    }
+    buf
+}
+
+/// S4U logon of the given account with Administrators and the session's logon SID added
+/// to the resulting token (the local Administrators group is never changed).
+fn s4u_admin_token(acc: &AccountName, logon_sid: &[u8]) -> Result<HANDLE, String> {
+    let lsa = lsa_connect()?;
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let local = !acc.domain.is_empty() && acc.domain.eq_ignore_ascii_case(&computer);
+    let (package, buf, len) = if local {
+        let package = lsa_package(&lsa, b"MICROSOFT_AUTHENTICATION_PACKAGE_V1_0")?;
+        let (b, l) = build_s4u(&acc.name, &acc.domain);
+        (package, b, l)
+    } else {
+        let package = lsa_package(&lsa, b"Kerberos")?;
+        let (b, l) = build_s4u(&principal_name(acc), "");
+        (package, b, l)
+    };
+
+    let mut admins = [0u8; 68];
+    let mut interactive = [0u8; 68];
+    unsafe {
+        let mut n = admins.len() as DWORD;
+        if CreateWellKnownSid(
+            WIN_BUILTIN_ADMINISTRATORS_RID,
+            std::ptr::null_mut(),
+            admins.as_mut_ptr() as PSID,
+            &mut n,
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Administrators) failed: {}",
+                last_error_string()
+            ));
+        }
+        let mut n = interactive.len() as DWORD;
+        if CreateWellKnownSid(
+            WIN_INTERACTIVE_RID,
+            std::ptr::null_mut(),
+            interactive.as_mut_ptr() as PSID,
+            &mut n,
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Interactive) failed: {}",
+                last_error_string()
+            ));
+        }
+    }
+    let enabled = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+    let groups_first = [
+        (admins.as_ptr() as PSID, enabled),
+        (logon_sid.as_ptr() as PSID, enabled | SE_GROUP_LOGON_ID),
+    ];
+    // Batch and network logons lack INTERACTIVE; add it so the token matches a normal sign-in
+    // for ACLs that grant INTERACTIVE.
+    let groups_fallback = [
+        (admins.as_ptr() as PSID, enabled),
+        (logon_sid.as_ptr() as PSID, enabled | SE_GROUP_LOGON_ID),
+        (interactive.as_ptr() as PSID, enabled),
+    ];
+    let buf_first = token_groups_buf(&groups_first);
+    let buf_fallback = token_groups_buf(&groups_fallback);
+
+    let mut source = TOKEN_SOURCE {
+        SourceName: [0; 8],
+        SourceIdentifier: LUID::default(),
+    };
+    for (dst, src) in source.SourceName.iter_mut().zip(*b"Elevator") {
+        *dst = src as i8;
+    }
+    unsafe { AllocateLocallyUniqueId(&mut source.SourceIdentifier) };
+    let origin = lsa_string(b"ElevatorManager");
+
+    let mut last = String::new();
+    for (logon_type, groups) in [
+        (SECURITY_LOGON_TYPE_INTERACTIVE, &buf_first),
+        (SECURITY_LOGON_TYPE_BATCH, &buf_fallback),
+        (SECURITY_LOGON_TYPE_NETWORK, &buf_fallback),
+    ] {
+        let mut profile: *mut c_void = std::ptr::null_mut();
+        let mut profile_len = 0u32;
+        let mut logon_id = LUID::default();
+        let mut token: HANDLE = std::ptr::null_mut();
+        let mut quotas = QUOTA_LIMITS::default();
+        let mut substatus = 0i32;
+        let st = unsafe {
+            LsaLogonUser(
+                lsa.0,
+                &origin,
+                logon_type,
+                package,
+                buf.as_ptr() as *mut c_void,
+                len as u32,
+                groups.as_ptr() as *mut c_void,
+                &source,
+                &mut profile,
+                &mut profile_len,
+                &mut logon_id,
+                &mut token,
+                &mut quotas,
+                &mut substatus,
+            )
+        };
+        if !profile.is_null() {
+            unsafe { LsaFreeReturnBuffer(profile) };
+        }
+        if st >= 0 && !token.is_null() {
+            return Ok(token);
+        }
+        last = nt_status_text(st);
+    }
+    Err(format!("S4U logon for '{}' failed: {}", acc.full(), last))
+}
+
+/// With UAC on, a logon that includes Administrators returns the filtered token; the full
+/// (elevated) token is linked to it.
+fn full_admin_token(token: HANDLE) -> Result<HANDLE, String> {
+    unsafe {
+        let mut kind: i32 = 0;
+        let mut len = 0u32;
+        if GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_TYPE_CLASS,
+            &mut kind as *mut i32 as *mut c_void,
+            size_of::<i32>() as u32,
+            &mut len,
+        ) != 0
+            && kind == TOKEN_ELEVATION_TYPE_LIMITED
+        {
+            let mut linked = TOKEN_LINKED_TOKEN {
+                LinkedToken: std::ptr::null_mut(),
+            };
+            if GetTokenInformation(
+                token,
+                TOKEN_LINKED_TOKEN_CLASS,
+                &mut linked as *mut TOKEN_LINKED_TOKEN as *mut c_void,
+                size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut len,
+            ) != 0
+                && !linked.LinkedToken.is_null()
+            {
+                CloseHandle(token);
+                return Ok(linked.LinkedToken);
+            }
+        }
+        Ok(token)
+    }
+}
+
+/// A primary copy of `token` bound to `session`.
+fn primary_for_session(token: HANDLE, session: u32) -> Result<HANDLE, String> {
+    unsafe {
+        let mut primary: HANDLE = std::ptr::null_mut();
+        let ok = DuplicateTokenEx(
+            token,
+            MAXIMUM_ALLOWED,
+            std::ptr::null_mut(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut primary,
+        );
+        if ok == 0 || primary.is_null() {
+            return Err(format!("DuplicateTokenEx failed: {}", last_error_string()));
+        }
+        let mut sess = session;
+        if SetTokenInformation(
+            primary,
+            TOKEN_SESSION_ID_CLASS,
+            &mut sess as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            let err = last_error_string();
+            CloseHandle(primary);
+            return Err(format!("SetTokenInformation(TokenSessionId) failed: {}", err));
+        }
+        Ok(primary)
+    }
+}
+
+fn launch_standard(spec: &LaunchSpec, session: &StandardSession) -> Result<u32, String> {
+    let raw = s4u_admin_token(&session.account, &session.logon_sid)?;
+    let full = full_admin_token(raw)?;
+    let primary = match primary_for_session(full, session.session) {
+        Ok(p) => {
+            unsafe { CloseHandle(full) };
+            p
+        }
+        Err(e) => {
+            unsafe { CloseHandle(full) };
+            return Err(e);
+        }
+    };
+    if !token_is_elevated(primary) {
+        unsafe { CloseHandle(primary) };
+        return Err("S4U token is not elevated (filtered token and no linked token)".into());
+    }
+    if let Err(e) = revalidate_spec(spec) {
+        unsafe { CloseHandle(primary) };
+        return Err(format!("pre-launch re-validation failed: {}", e));
+    }
+    let mut env: *mut c_void = std::ptr::null_mut();
+    if unsafe { CreateEnvironmentBlock(&mut env, primary, 0) } == 0 {
+        env = std::ptr::null_mut();
+    }
+    let desktop = to_wide("winsta0\\default");
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    si.lpDesktop = desktop.as_ptr() as LPWSTR;
+    let app_wide = to_wide(&spec.exe);
+    let mut cmdline_wide = spec.cmdline.clone();
+    let workdir_wide = spec.workdir.as_deref().map(to_wide).unwrap_or_default();
+    let workdir_ptr: LPCWSTR = if workdir_wide.is_empty() {
+        std::ptr::null()
+    } else {
+        workdir_wide.as_ptr()
+    };
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            primary,
+            app_wide.as_ptr(),
+            cmdline_wide.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
+            env,
+            workdir_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    let err = last_error_string();
+    let pid = pi.dwProcessId;
+    unsafe {
+        if !env.is_null() {
+            DestroyEnvironmentBlock(env);
+        }
+        CloseHandle(primary);
+        if ok != 0 {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    if ok == 0 {
+        return Err(format!("CreateProcessAsUser failed: {}", err));
+    }
+    Ok(pid)
+}
+
+fn run_standard(cfg: &RecordConfig, spec: &LaunchSpec, rel: &str, target_path: &std::path::Path) {
+    log(&format!(
+        "SessionLauncher starting: pid={} session={} mode=standard elevated={}",
+        std::process::id(),
+        current_session_id(),
+        current_elevated()
+    ));
+    log(&format!(
+        "Requested target: '{}' -> {}",
+        rel,
+        display_path(target_path)
+    ));
+    match standard_session(&cfg.allowed_sids) {
+        Ok(s) => {
+            log(&format!(
+                "Standard-mode user: {} (session {})",
+                s.account.full(),
+                s.session
+            ));
+            match launch_standard(spec, &s) {
+                Ok(pid) => log(&format!(
+                    "Launched ELEVATED as the standard user with a one-off admin token. PID={}",
+                    pid
+                )),
+                Err(e) => log(&format!("ERROR: {}", e)),
+            }
+        }
+        Err(e) => log(&format!("ERROR: {}", e)),
+    }
+    log("Done.");
 }
 
 // ---------------------------------------------------------------------------

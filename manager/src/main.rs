@@ -128,6 +128,8 @@ struct NewForm {
     name: String,
     /// false = password mode (dedicated account, two tasks); true = interactive self mode
     interactive: bool,
+    /// 标准用户提权模式：SYSTEM 任务 + 以登录用户本人的一次性管理员令牌运行
+    standard: bool,
     create_new_admin: bool,
     admin_account: String,
     interactive_account: String,
@@ -163,6 +165,7 @@ impl Default for NewForm {
         NewForm {
             name: String::new(),
             interactive: false,
+            standard: false,
             create_new_admin: true,
             admin_account: admin,
             interactive_account: user,
@@ -332,7 +335,7 @@ impl App {
         self.selected = Some(id.clone());
         if let Some(r) = self.store.records.iter().find(|r| r.id == id).cloned() {
             let mut form = EditForm::from_record(&r);
-            if !r.interactive() {
+            if !r.interactive() && !r.standard() {
                 form.policy.preview(&r, self.policy_cache.get(&r.admin_sid));
             }
             self.edit = Some(form);
@@ -377,10 +380,10 @@ impl App {
                             ui.colored_label(pal.red,op.summary());
                         }else{
                             ui.label(op.summary());
-                            if *op==Maintenance::Rebuild && !r.interactive() && !r.admin_created_by_tool{
+                            if *op==Maintenance::Rebuild && !r.interactive() && !r.standard() && !r.admin_created_by_tool{
                                 ui.label("需要重建计划任务，请输入该账户当前密码。密码只用于本次操作。");
                                 password_input(ui,pw,"当前密码");allow=!pw.is_empty();
-                            }else if *op==Maintenance::Rebuild && r.admin_created_by_tool{
+                            }else if *op==Maintenance::Rebuild && (r.admin_created_by_tool || r.standard()){
                                 ui.label("将保留凭据任务并重建启动任务。");
                             }
                         }
@@ -594,7 +597,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.navigate(Destination::New(false), &ctx);
+                    self.navigate(Destination::New(0), &ctx);
                 }
                 ui.horizontal(|ui| {
                     let space = if self.filter.is_empty() { 0. } else { 62. };
@@ -612,9 +615,12 @@ impl App {
                 let mut matches = 0;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for r in &self.store.records {
-                        if !r.name.to_lowercase().contains(&filter)
-                            && !r.admin_account.to_lowercase().contains(&filter)
-                        {
+                        let haystack = if r.standard() {
+                            format!("{} {}", r.name, r.allowed_users.join(" ")).to_lowercase()
+                        } else {
+                            format!("{} {}", r.name, r.admin_account).to_lowercase()
+                        };
+                        if !haystack.contains(&filter) {
                             continue;
                         }
                         matches += 1;
@@ -623,8 +629,15 @@ impl App {
                             "待处理"
                         } else if r.interactive() {
                             "免打扰"
+                        } else if r.standard() {
+                            "标准用户"
                         } else {
                             "专用账户"
+                        };
+                        let subtitle = if r.standard() {
+                            format!("{}  ·  {}", mode, r.allowed_users.join("、"))
+                        } else {
+                            format!("{}  ·  {}", mode, r.admin_account)
                         };
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 61.),
@@ -648,7 +661,7 @@ impl App {
                             (10., r.name.clone(), 15., pal.ink),
                             (
                                 34.,
-                                format!("{}  ·  {}", mode, r.admin_account),
+                                subtitle.clone(),
                                 13.,
                                 pal.mute,
                             ),
@@ -664,7 +677,7 @@ impl App {
                             p.galley(rect.min + egui::vec2(13., offset), galley, color);
                         }
                         if response
-                            .on_hover_text(format!("{}\n{}", r.name, r.admin_account))
+                            .on_hover_text(format!("{}\n{}", r.name, subtitle))
                             .clicked()
                         {
                             select = Some(r.id.clone());
@@ -701,17 +714,28 @@ impl App {
                         "管理启动记录",
                         "选择左侧记录查看授权、启动目标和检查结果。",
                     );
-                    ui.columns(2, |cols| {
-                        for (i, (label, desc, action)) in [
+                    ui.columns(3, |cols| {
+                        for (i, (label, desc, action, badge_text, good)) in [
                             (
                                 "专用管理员账户",
                                 "为指定用户管理白名单，使用独立的本地管理员账户和两个计划任务。",
                                 "新建专用账户记录",
+                                "双任务",
+                                false,
+                            ),
+                            (
+                                "标准用户提权",
+                                "名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行白名单程序。不建账户、不存密码。",
+                                "新建标准用户记录",
+                                "单任务",
+                                true,
                             ),
                             (
                                 "免打扰白名单",
                                 "供已有管理员本人使用。只在本人登录时可用，无需保存账户密码。",
                                 "新建免打扰记录",
+                                "单任务",
+                                true,
                             ),
                         ]
                         .iter()
@@ -719,19 +743,20 @@ impl App {
                         {
                             surface(&cols[i]).show(&mut cols[i], |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.set_min_height(164.);
+                                ui.set_min_height(190.);
                                 ui.horizontal(|ui| {
                                     if HAS_ICONS.get()==Some(&true){
-                                        ui.label(RichText::new(if i==0{"\u{E77B}"}else{"\u{E945}"}).size(25.).color(if i==0{pal.accent}else{pal.green}));
+                                        let glyph = match i { 0 => "\u{E77B}", 1 => "\u{E8D7}", _ => "\u{E945}" };
+                                        ui.label(RichText::new(glyph).size(25.).color(if *good{pal.green}else{pal.accent}));
                                     }
-                                    badge(ui, if i == 0 { "双任务" } else { "单任务" }, i == 1)
+                                    badge(ui, badge_text, *good)
                                 });
                                 ui.add_space(3.);
                                 ui.label(RichText::new(*label).size(19.).strong());
                                 ui.label(RichText::new(*desc).color(pal.mute).size(14.));
                                 ui.add_space(6.);
                                 if ui.horizontal(|ui| primary(ui, action)).inner {
-                                    self.navigate(Destination::New(i == 1),&ctx);
+                                    self.navigate(Destination::New(i as u8),&ctx);
                                 }
                             });
                         }
@@ -764,7 +789,11 @@ impl App {
                     .open(&mut open)
                     .show(&ctx, |ui| {
                         egui::ScrollArea::vertical().max_height(304.).show(ui,|ui|{ui.strong(format!("{}   ·   {}", rec.name, rec.id));
-                        ui.label(format!("管理员账户   {}", rec.admin_account));
+                        if rec.standard() {
+                            ui.label("标准用户提权模式   ·   不涉及管理员账户");
+                        } else {
+                            ui.label(format!("管理员账户   {}", rec.admin_account));
+                        }
                         if self.dirty() {
                             ui.colored_label(pal.red, "删除该记录也会丢弃未保存的修改。");
                         }
@@ -772,6 +801,8 @@ impl App {
                         ui.strong("以下项目将被删除");
                         if rec.interactive() {
                             ui.label(format!("  • 免打扰计划任务 ({})", rec.game_task));
+                        } else if rec.standard() {
+                            ui.label(format!("  • 标准用户提权计划任务 ({})", rec.game_task));
                         } else {
                             ui.label(format!(
                                 "  • 两个计划任务 ({} / {})",
@@ -781,7 +812,9 @@ impl App {
                         }
                         ui.label("  • 记录目录中的全部文件，以及运行目录中的程序、配置和日志");
                         ui.separator();
-                        if rec.admin_created_by_tool && refs > 0 {
+                        if rec.standard() {
+                            ui.label("不涉及任何账户：删除记录不会改动账户或其登录设置。");
+                        } else if rec.admin_created_by_tool && refs > 0 {
                             ui.colored_label(
                                 pal.red,
                                 format!(
@@ -880,12 +913,18 @@ impl App {
             field(ui,"记录名称",|ui|{ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("名称即记录文件夹名").desired_width(320.));});
                 ui.separator();
                 field(ui,"模式",|ui|{ui.horizontal_wrapped(|ui|{
-                        if tab(ui,"专用管理员账户",!form.interactive){form.interactive=false;}
-                        if tab(ui,"免打扰白名单",form.interactive){form.interactive=true;}
+                        if tab(ui,"专用管理员账户",!form.interactive && !form.standard){form.interactive=false;form.standard=false;}
+                        if tab(ui,"标准用户提权",form.standard){form.standard=true;form.interactive=false;}
+                        if tab(ui,"免打扰白名单",form.interactive){form.interactive=true;form.standard=false;}
                     });
-                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存。"});});
+                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码。"}else if form.standard{"名单内的标准用户运行白名单程序时，以本人身份获得一次性管理员令牌；不建账户、不存密码。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存。"});});
                 ui.separator();
-                field(ui,"管理员账户",|ui|{if form.interactive {
+                field(ui,"管理员账户",|ui|{if form.standard {
+                        form.existing_pw.zeroize();
+                        form.policy=Default::default();
+                        ui.label("不需要管理员账户");
+                        muted(ui,"运行时把 Administrators 与登录 SID 加入登录用户本人的一次性 S4U 登录令牌，再以该令牌启动目标；不创建账户、不改密码、不改账户组。请填写本机标准用户账户（本地账户）。");
+                    } else if form.interactive {
                         form.existing_pw.zeroize();
                         form.policy=Default::default();
                         ui.horizontal_wrapped(|ui| {
@@ -938,6 +977,9 @@ impl App {
                                 .hint_text("多个用户名用逗号 / 空格 / 换行分隔"),
                         );
                         interaction::account_picker(ui,&mut form.allowed_users,&self.local_users);
+                        if form.standard {
+                            muted(ui,"这些账户触发时以各自登录会话的用户身份运行；不在名单内的用户无法触发本记录。");
+                        }
                     }});
 
         });
@@ -952,8 +994,11 @@ impl App {
                 .inner
             {
                 let interactive = form.interactive;
+                let standard = form.standard;
                 let admin_account = if interactive {
                     form.interactive_account.trim().to_string()
+                } else if standard {
+                    String::new()
                 } else {
                     form.admin_account.clone()
                 };
@@ -961,14 +1006,16 @@ impl App {
                 initial.hidden = initial.rights.interactive;
                 let req = ops::CreateRequest {
                     name: form.name.clone(),
-                    create_new_admin: if interactive {
+                    create_new_admin: if interactive || standard {
                         false
                     } else {
                         form.create_new_admin
                     },
                     interactive,
+                    standard,
                     admin_account,
                     existing_password: if !interactive
+                        && !standard
                         && !form.create_new_admin
                         && !form.existing_pw.is_empty()
                     {
@@ -982,7 +1029,7 @@ impl App {
                         parse_users(&form.allowed_users, &self.local_users)
                     },
                     initial,
-                    policy: if !interactive && !form.create_new_admin {
+                    policy: if !interactive && !standard && !form.create_new_admin {
                         form.policy.current()
                     } else {
                         None
@@ -1037,6 +1084,8 @@ impl App {
                     ui,
                     if rec.interactive() {
                         "免打扰白名单"
+                    } else if rec.standard() {
+                        "标准用户提权"
                     } else {
                         "专用管理员"
                     },
@@ -1049,7 +1098,12 @@ impl App {
             });
         });
         ui.label(
-            RichText::new(format!("{}    /    {}", rec.admin_account, rec.id)).color(pal.mute),
+            RichText::new(if rec.standard() {
+                format!("标准用户提权 · 以登录用户自身的一次性管理员令牌运行    /    {}", rec.id)
+            } else {
+                format!("{}    /    {}", rec.admin_account, rec.id)
+            })
+            .color(pal.mute),
         );
         if !rec.pending.is_empty() {
             let message = if rec.rotation_resume().is_some() {
@@ -1066,7 +1120,7 @@ impl App {
             };
             ui.colored_label(pal.red, message);
         }
-        if rec.admin_sid.is_empty() && rec.pending.is_empty() {
+        if rec.admin_sid.is_empty() && rec.pending.is_empty() && !rec.standard() {
             ui.colored_label(pal.red, "缺少账户 SID，无法核对身份。");
         }
         ui.horizontal_wrapped(|ui| {
@@ -1093,7 +1147,7 @@ impl App {
         let mut refresh_clicked = false;
         let mut open_dir_clicked = false;
         let mut shortcut_clicked: Option<String> = None;
-        let editable = rec.pending.is_empty() && !rec.admin_sid.is_empty();
+        let editable = rec.pending.is_empty() && (rec.standard() || !rec.admin_sid.is_empty());
         let revoke = rec.can_revoke_stale();
         let fields_height = if self.page == 0 {
             (ui.available_height() - 54.).max(44.)
@@ -1106,10 +1160,17 @@ impl App {
             if self.page==0{
             title(ui,"账户与授权",if revoke {"维护未完成。此时只能移除已删除或同名重建的用户，请保留其余用户的顺序。"}
                 else if rec.interactive() {"此记录仅供指定的管理员本人使用。"}
+                else if rec.standard() {"名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行启动目标；不创建账户、不改密码。"}
                 else {"账户策略会影响此账户的所有登录。更改只在保存后生效。"});
             field(ui,"记录名称",|ui|{ui.add_enabled(editable,egui::TextEdit::singleline(&mut edit.name).desired_width(320.0)).on_hover_text("保存后将同步重命名记录文件夹");});
                 ui.separator();
-                field(ui,"管理员账户",|ui|{ui.label(&rec.admin_account);
+                field(ui,"管理员账户",|ui|{
+                    if rec.standard() {
+                        ui.label("不需要管理员账户");
+                        muted(ui,"以触发时登录会话的用户本人身份运行：SYSTEM 启动器为该用户做一次 S4U 登录，把 Administrators 与本次登录的登录 SID 加入这一枚令牌后启动目标。不创建账户、不修改密码或账户组。");
+                        return;
+                    }
+                    ui.label(&rec.admin_account);
                     if rec.interactive() {
                         muted(ui,"免打扰模式：使用该账户自己的提升令牌（不创建账户、不修改密码或登录设置）");
                     } else {
@@ -1194,13 +1255,17 @@ impl App {
                 detail(ui,"运行目录",rec.runtime_dir().display().to_string());
                 ui.separator();
                 detail(ui,"启动任务",&rec.game_task);
-                if !rec.interactive(){ui.separator();detail(ui,"凭据任务",&rec.helper_task);}
+                if !rec.interactive() && !rec.standard(){ui.separator();detail(ui,"凭据任务",&rec.helper_task);}
                 ui.separator();
-                detail(ui,"账户 SID",&rec.admin_sid);
+                if rec.standard() {
+                    detail(ui,"可提权 SID",rec.allowed_sids.join(", "));
+                } else {
+                    detail(ui,"账户 SID",&rec.admin_sid);
+                }
                 ui.add_space(4.);
                 ui.horizontal_wrapped(|ui|{
                     let enabled = matches!(rec.pending.as_str(),""|"更新"|"策略更新"|"修复"|"任务重建");
-                    let reason = if rec.admin_sid.is_empty() {"请先核对账户身份"}
+                    let reason = if rec.admin_sid.is_empty() && !rec.standard() {"请先核对账户身份"}
                         else if edit.dirty(rec) {"请先保存或还原基本设置"}
                         else if !enabled {"请先完成上方提示的维护操作"}
                         else {""};
@@ -1216,7 +1281,7 @@ impl App {
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("清理启动日志").clicked(){self.confirm=Some(Confirm::ClearLogs(rec.id.clone()));}
                     if ui.button("清理历史桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(None));}
-                    if !rec.interactive() && ui.button("清理本账户桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(Some(rec.id.clone())));}
+                    if !rec.interactive() && !rec.standard() && ui.button("清理本账户桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(Some(rec.id.clone())));}
                 });
                 ui.separator();
                 ui.label(RichText::new("敏感操作").color(pal.red).strong());

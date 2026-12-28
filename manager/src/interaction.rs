@@ -38,7 +38,8 @@ pub(super) fn account_picker(ui: &mut egui::Ui, field: &mut String, users: &[Str
 }
 
 pub(super) enum Destination {
-    New(bool),
+    /// 0 = 专用管理员账户，1 = 免打扰白名单，2 = 标准用户提权
+    New(u8),
     Select(String),
     Overview,
     Close,
@@ -62,6 +63,7 @@ impl NewForm {
             || self.create_new_admin != base.create_new_admin
             || self.admin_account != base.admin_account
             || self.interactive_account != base.interactive_account
+            || self.standard != base.standard
             || !self.existing_pw.is_empty()
             || !self.allowed_users.is_empty()
             || self.initial != base.initial
@@ -69,14 +71,22 @@ impl NewForm {
     }
 
     pub(super) fn missing(&self) -> Option<&'static str> {
+        if let Some(reason) = store::name_error(&self.name) {
+            return Some(reason);
+        }
+        if self.standard {
+            let has_user = self
+                .allowed_users
+                .split([',', ';', '\n', '、', '，', ' '])
+                .any(|s| !s.trim().is_empty());
+            return if has_user { None } else { Some("请填写可提权用户") };
+        }
         let account = if self.interactive {
             &self.interactive_account
         } else {
             &self.admin_account
         };
-        if let Some(reason) = store::name_error(&self.name) {
-            Some(reason)
-        } else if account.trim().is_empty() {
+        if account.trim().is_empty() {
             Some("请填写管理员账户名")
         } else if !self.interactive && self.create_new_admin {
             ops::new_account_error(account)
@@ -119,7 +129,8 @@ impl App {
             Destination::New(mode) => {
                 self.start_form();
                 if let Some(f) = &mut self.new_form {
-                    f.interactive = mode;
+                    f.interactive = mode == 1;
+                    f.standard = mode == 2;
                 }
             }
             Destination::Select(id) => {
@@ -242,7 +253,7 @@ mod tests {
     fn new_form_opens_only_after_discard() {
         let ctx = egui::Context::default();
         let mut app = editing();
-        app.navigate(Destination::New(true), &ctx);
+        app.navigate(Destination::New(1), &ctx);
         assert!(app.new_form.is_none());
         let Some(Confirm::Discard(dest)) = app.confirm.take() else {
             panic!("missing confirmation")

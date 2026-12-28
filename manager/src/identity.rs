@@ -29,6 +29,9 @@ fn compare(a: &str, b: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn admin(r: &Record) -> Result<(), String> {
+    if r.standard() {
+        return Ok(());
+    }
     compare(&r.admin_sid, &local_sid(&r.admin_account)?)
 }
 pub fn check(r: &Record) -> Result<(), String> {

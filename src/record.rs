@@ -57,6 +57,7 @@ pub fn name_error(name: &str) -> Option<&'static str> {
 
 pub const MODE_PASSWORD: &str = "password";
 pub const MODE_INTERACTIVE: &str = "interactive";
+pub const MODE_STANDARD: &str = "standard";
 
 #[derive(Clone, Debug)]
 pub struct RecordConfig {
@@ -70,13 +71,20 @@ pub struct RecordConfig {
     /// SYSTEM scheduled task (password mode) or the single interactive task (interactive mode)
     /// that SessionTrigger asks Task Scheduler to run.
     pub game_task: String,
-    /// `password` or `interactive`.
+    /// `password`, `interactive` or `standard`.
     pub mode: String,
+    /// Standard mode: SIDs of the allowed standard users (who may have this record's target
+    /// started elevated as themselves with Administrators added to a one-off S4U logon token).
+    pub allowed_sids: Vec<String>,
 }
 
 impl RecordConfig {
     pub fn is_interactive(&self) -> bool {
         self.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
+    }
+
+    pub fn is_standard(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(MODE_STANDARD)
     }
 
     /// Parse a simple `key=value` file (UTF-8, `#` comments, unknown keys ignored).
@@ -89,6 +97,7 @@ impl RecordConfig {
             helper_task: String::new(),
             game_task: String::new(),
             mode: MODE_PASSWORD.to_string(),
+            allowed_sids: Vec::new(),
         };
         for line in s.lines() {
             let line = line.trim();
@@ -106,6 +115,13 @@ impl RecordConfig {
                 "helper_task" if !v.is_empty() => c.helper_task = v,
                 "game_task" if !v.is_empty() => c.game_task = v,
                 "mode" if !v.is_empty() => c.mode = v,
+                "allowed_sids" => {
+                    c.allowed_sids = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -113,10 +129,14 @@ impl RecordConfig {
     }
 
     pub fn to_ini(&self) -> String {
-        format!(
+        let mut out = format!(
             "id={}\nname={}\nmode={}\nadmin_account={}\nhelper_task={}\ngame_task={}\n",
             self.id, self.name, self.mode, self.admin_account, self.helper_task, self.game_task
-        )
+        );
+        if !self.allowed_sids.is_empty() {
+            out.push_str(&format!("allowed_sids={}\n", self.allowed_sids.join(",")));
+        }
+        out
     }
 
     pub fn load(path: &Path) -> Result<RecordConfig, String> {
@@ -125,16 +145,19 @@ impl RecordConfig {
         let c = RecordConfig::parse(&text);
         if !c.mode.eq_ignore_ascii_case(MODE_PASSWORD)
             && !c.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
+            && !c.mode.eq_ignore_ascii_case(MODE_STANDARD)
         {
             return Err(format!(
-                "'{}' has unknown mode '{}' (expected '{}' or '{}')",
+                "'{}' has unknown mode '{}' (expected '{}', '{}' or '{}')",
                 path.display(),
                 c.mode,
                 MODE_PASSWORD,
-                MODE_INTERACTIVE
+                MODE_INTERACTIVE,
+                MODE_STANDARD
             ));
         }
         let interactive = c.is_interactive();
+        let standard = c.is_standard();
         let mut missing = Vec::new();
         if c.id.is_empty() {
             missing.push("id");
@@ -142,14 +165,17 @@ impl RecordConfig {
         if c.name.is_empty() {
             missing.push("name");
         }
-        if c.admin_account.is_empty() {
+        if !standard && c.admin_account.is_empty() {
             missing.push("admin_account");
         }
-        if !interactive && c.helper_task.is_empty() {
+        if !interactive && !standard && c.helper_task.is_empty() {
             missing.push("helper_task");
         }
         if c.game_task.is_empty() {
             missing.push("game_task");
+        }
+        if standard && c.allowed_sids.is_empty() {
+            missing.push("allowed_sids");
         }
         if !missing.is_empty() {
             return Err(format!(
@@ -182,5 +208,28 @@ mod tests {
         let i2 = RecordConfig::parse(&i.to_ini());
         assert!(i2.is_interactive());
         assert_eq!(i2.game_task, "g");
+    }
+
+    #[test]
+    fn standard_mode_ini_roundtrip() {
+        let text = "id=r3\nname=n\nmode=standard\ngame_task=g\nallowed_sids=S-1-5-21-1-1001,S-1-5-21-1-1002\n";
+        let c = RecordConfig::parse(text);
+        assert!(c.is_standard());
+        assert!(!c.is_interactive());
+        assert!(c.admin_account.is_empty());
+        assert!(c.helper_task.is_empty());
+        assert_eq!(c.allowed_sids.len(), 2);
+        let back = RecordConfig::parse(&c.to_ini());
+        assert!(back.is_standard());
+        assert_eq!(back.allowed_sids, c.allowed_sids);
+        // load() accepts a complete standard config and rejects one without allowed_sids
+        let dir = std::env::temp_dir().join(format!("sl-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(RECORD_FILE);
+        std::fs::write(&p, c.to_ini()).unwrap();
+        assert!(RecordConfig::load(&p).is_ok());
+        std::fs::write(&p, "id=r3\nname=n\nmode=standard\ngame_task=g\n").unwrap();
+        assert!(RecordConfig::load(&p).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
