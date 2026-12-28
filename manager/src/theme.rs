@@ -40,10 +40,10 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(29, 31, 36),
             line: glass(255, 255, 255, 29),
             tint: rgb(41, 69, 88),
-            card: glass(48, 50, 56, 188),
+            card: glass(48, 50, 56, 235),
             control: rgb(60, 62, 68),
-            pane: glass(33, 36, 43, 104),
-            base: glass(19, 22, 29, 72),
+            pane: glass(33, 36, 43, 205),
+            base: glass(22, 25, 31, 150),
             good: rgb(34, 65, 54),
         }
     } else {
@@ -57,10 +57,10 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(235, 240, 247),
             line: glass(17, 31, 47, 32),
             tint: rgb(218, 236, 252),
-            card: glass(255, 255, 255, 172),
+            card: glass(255, 255, 255, 240),
             control: rgb(252, 253, 255),
-            pane: glass(247, 250, 255, 106),
-            base: glass(228, 239, 252, 68),
+            pane: glass(248, 250, 254, 200),
+            base: glass(235, 241, 250, 150),
             good: rgb(216, 244, 228),
         }
     }

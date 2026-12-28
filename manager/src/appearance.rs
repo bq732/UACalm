@@ -33,12 +33,16 @@ impl Mode {
         }
     }
 }
-// DWMSBT_TRANSIENTWINDOW requests Desktop Acrylic across the viewport.
+// DWMSBT_TRANSIENTWINDOW requests Desktop Acrylic across the viewport (the same system
+// backdrop Arke uses). The frame is deliberately NOT extended into the client area
+// (DwmExtendFrameIntoClientArea): with an extended frame DWM also paints its native caption
+// over the top of our custom caption, in the Windows accent color when "show accent color on
+// title bars" is enabled. The backdrop attribute alone works on the transparent window
+// surface that winit's with_transparent(true) creates.
 const DESKTOP_ACRYLIC: i32 = 3;
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, key: u32, value: &i32, size: u32) -> i32;
-    fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: &[i32; 4]) -> i32;
 }
 #[repr(C)]
 struct Contrast {
@@ -132,12 +136,9 @@ impl Appearance {
         // The handle belongs to this viewport for the lifetime of the app.
         self.glass = unsafe {
             DwmSetWindowAttribute(self.hwnd, 20, &(dark as i32), 4);
-            let ok = enabled
-                && DwmSetWindowAttribute(self.hwnd, 38, &DESKTOP_ACRYLIC, 4) >= 0
-                && DwmExtendFrameIntoClientArea(self.hwnd, &[-1; 4]) >= 0;
+            let ok = enabled && DwmSetWindowAttribute(self.hwnd, 38, &DESKTOP_ACRYLIC, 4) >= 0;
             if !ok {
                 DwmSetWindowAttribute(self.hwnd, 38, &1, 4);
-                DwmExtendFrameIntoClientArea(self.hwnd, &[0; 4]);
             }
             ok
         };
