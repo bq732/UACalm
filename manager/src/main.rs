@@ -1980,4 +1980,47 @@ mod ui_tests {
             }
         }
     }
+    /// Local CPU profiling: offscreen layout + tessellation + software raster per frame.
+    /// Run with `cargo test --release -p elevator-manager --bin ElevatorManager bench_render_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_render_frame() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        setup_fonts(&ctx);
+        let mut canvas = software::Canvas::default();
+        for (label, w, h, scale) in [
+            ("overview-1200x780@1.0", 1200., 780., 1.0f32),
+            ("overview-1200x780@1.5", 1200., 780., 1.5f32),
+            ("overview-1920x1080@1.0", 1920., 1080., 1.0f32),
+        ] {
+            let mut app = App::empty();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let frame = |app: &mut App, canvas: &mut software::Canvas| {
+                let input = egui::RawInput { screen_rect: Some(bounds), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                let shapes = ctx.tessellate(out.shapes, scale);
+                let _ = canvas.render([(w * scale) as usize, (h * scale) as usize], scale, &mut out.textures_delta, &shapes);
+            };
+            frame(&mut app, &mut canvas);
+            let n = 12;
+            let start = std::time::Instant::now();
+            for _ in 0..n { frame(&mut app, &mut canvas); }
+            let avg = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("BENCH {label} avg_frame_ms={avg:.2}");
+
+            let mut app = App::empty();
+            let rec: Record = serde_json::from_str(r#"{"id":"r1","name":"测试记录","admin_account":"LocalAdmin","helper_task":"Elevate-r1-Helper","game_task":"Elevate-Game-0000000000000000","admin_sid":"S-1-5-21-10","launch_key":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+            app.store.records.push(rec.clone());
+            app.store.loaded = Some("x".into());
+            app.select(rec.id);
+            app.page = 0;
+            frame(&mut app, &mut canvas);
+            let start = std::time::Instant::now();
+            for _ in 0..n { frame(&mut app, &mut canvas); }
+            let avg = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("BENCH {label} record-page avg_frame_ms={avg:.2}");
+        }
+    }
+
 }

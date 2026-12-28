@@ -139,12 +139,19 @@ impl Appearance {
         if self.hwnd == 0 {
             return;
         }
-        let period = Duration::from_secs(1);
-        ctx.request_repaint_after(period);
-        if self.last.is_some_and(|t| t.elapsed() < period) {
-            return;
+        // Theme/transparency changes are rare; re-check every 5 s instead of forcing a
+        // full software-rendered repaint every second while idle. Schedule from the last
+        // check (not from the last draw) so other repaint events cannot starve the poll.
+        let period = Duration::from_secs(5);
+        if let Some(last) = self.last {
+            let elapsed = last.elapsed();
+            if elapsed < period {
+                ctx.request_repaint_after(period - elapsed);
+                return;
+            }
         }
         self.last = Some(Instant::now());
+        ctx.request_repaint_after(period);
         let system_dark = self.mode == Mode::Auto
             && preference("AppsUseLightTheme")
                 .map(|light| !light)

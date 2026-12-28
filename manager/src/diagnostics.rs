@@ -1,10 +1,6 @@
 //! No Windows handles cross the thread boundary. Keep at most one job in flight.
 use crate::{ops, store::Record};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::mpsc,
-    time::Duration,
-};
+use std::{collections::{HashMap, VecDeque}, sync::mpsc};
 fn target_error(error: &str) -> String {
     let reason = if error.contains("target rejected —") {
         "快捷方式指向的程序或其所在目录权限不安全。请核实下方路径和账户，外部文件不会自动修改。"
@@ -155,7 +151,6 @@ impl Diagnostics {
                             self.snap.scan_error = None;
                         }
                     }
-                    ctx.request_repaint_after(Duration::from_millis(200));
                     return;
                 }
             }
@@ -170,7 +165,6 @@ impl Diagnostics {
         let (early, listing) = mpsc::channel();
         self.job = Some(Job { result, listing });
         let ctx = ctx.clone();
-        ctx.request_repaint_after(Duration::from_millis(200));
         let previous = self.snap.names.clone();
         std::thread::spawn(move || {
             let snap = match ops::check_paths(&rec) {

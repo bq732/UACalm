@@ -81,10 +81,7 @@ impl Panel {
         if let Some(rx) = &self.job {
             let result = match rx.try_recv() {
                 Ok(r) => r,
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                    return;
-                }
+                Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => Err("读取登录设置中断，请重试。".into()),
             };
             self.job = None;

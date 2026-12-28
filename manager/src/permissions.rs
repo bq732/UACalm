@@ -396,9 +396,7 @@ impl Watch {
         } else {
             None
         };
-        if self.job.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        } else if self.rescan || self.next_scan.is_none_or(|t| Instant::now() >= t) {
+        if self.job.is_none() && (self.rescan || self.next_scan.is_none_or(|t| Instant::now() >= t)) {
             self.rescan = false;
             self.next_scan = Some(
                 Instant::now() + Duration::from_secs(if self.monitor.is_some() { 60 } else { 2 }),
