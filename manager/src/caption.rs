@@ -150,8 +150,10 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
             }
         }
     }
+    // The caption shares the sidebar's frame layer (the window background painted in App::draw),
+    // so under Acrylic the title bar stays as translucent as the frame, like Arke's top bar.
     egui::Panel::top("app-caption")
-        .frame(egui::Frame::new().fill(pal.pane))
+        .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
         .exact_size(HEIGHT)
         .show(ui, |ui| {
             let full = ui.max_rect();

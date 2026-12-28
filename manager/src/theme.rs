@@ -40,10 +40,13 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(29, 31, 36),
             line: glass(255, 255, 255, 29),
             tint: rgb(41, 69, 88),
-            card: glass(48, 50, 56, 235),
+            card: glass(48, 50, 56, 130),
             control: rgb(60, 62, 68),
-            pane: glass(33, 36, 43, 205),
-            base: glass(22, 25, 31, 150),
+            // Layers tuned like Arke's Acrylic material: the frame (sidebar + caption) is
+            // the base layer at ~0.60 opacity; the content pane adds ~0.20 more on top
+            // (combined ~0.68), so the blurred desktop stays faintly visible through both.
+            pane: glass(44, 47, 54, 52),
+            base: glass(22, 24, 30, 153),
             good: rgb(34, 65, 54),
         }
     } else {
@@ -57,10 +60,11 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(235, 240, 247),
             line: glass(17, 31, 47, 32),
             tint: rgb(218, 236, 252),
-            card: glass(255, 255, 255, 240),
+            card: glass(255, 255, 255, 150),
             control: rgb(252, 253, 255),
-            pane: glass(248, 250, 254, 200),
-            base: glass(235, 241, 250, 150),
+            // Same Acrylic layering as the dark theme: frame ~0.48, content ~0.83 combined.
+            pane: glass(248, 250, 254, 170),
+            base: glass(236, 242, 250, 122),
             good: rgb(216, 244, 228),
         }
     }
