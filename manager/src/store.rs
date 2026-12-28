@@ -5,7 +5,10 @@
 //!       ElevatorManager.exe   (single portable exe; the three runtime exes are embedded)
 //!       records.json          (this store)
 //!       records\<name>\       (user files only)
-//!       runtime\<id>\         (programs, configuration and logs)
+//!       runtime\              (ONE shared runtime for all records):
+//!           SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
+//!           session-launcher.log / launcher-helper.log
+//!           records\<id>.ini  (per-record configuration; no per-record exe copies)
 //!
 //! The program directory must be admin-only writable; `ops::ensure_layout` checks it.
 
@@ -31,6 +34,14 @@ pub fn records_dir() -> PathBuf {
 }
 pub fn runtime_root() -> PathBuf {
     root().join("runtime")
+}
+/// Shared runtime directory holding every record's `<id>.ini`.
+pub fn records_config_dir() -> PathBuf {
+    runtime_root().join(session_launcher::record::RECORD_CONFIG_DIR)
+}
+/// Configuration file of one record inside the shared runtime.
+pub fn record_config_path(id: &str) -> PathBuf {
+    session_launcher::record::config_path(&runtime_root(), id)
 }
 pub fn store_path() -> PathBuf {
     root().join("records.json")
@@ -61,8 +72,9 @@ pub struct Record {
     // Old fields are ignored by serde when opening existing manifests.
     pub helper_task: String,
     pub game_task: String,
-    /// "password" (dedicated admin account, two tasks) or "interactive" (single interactive
-    /// task, the logged-on admin user's own elevated token is used).
+    /// "password" (dedicated admin account, two tasks), "interactive" (single interactive
+    /// task, the logged-on admin user's own elevated token is used) or "standard" (SYSTEM
+    /// task + one-off S4U admin token for the logged-on user).
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default)]
@@ -105,8 +117,9 @@ impl Record {
     pub fn record_dir(&self) -> PathBuf {
         records_dir().join(&self.name)
     }
-    pub fn runtime_dir(&self) -> PathBuf {
-        runtime_root().join(&self.id)
+    /// This record's configuration file in the shared runtime (`runtime\records\<id>.ini`).
+    pub fn config_path(&self) -> PathBuf {
+        record_config_path(&self.id)
     }
     pub fn target_dir(&self) -> PathBuf {
         self.record_dir()
@@ -377,7 +390,7 @@ pub fn new_record_id(store: &Store) -> String {
             now_unix() & 0xFFFFF,
             r.iter().map(|b| format!("{:02x}", b)).collect::<String>()
         );
-        if store.find(&id).is_none() && !runtime_root().join(&id).exists() {
+        if store.find(&id).is_none() && !record_config_path(&id).exists() {
             return id;
         }
         crate::ffi::random_bytes(&mut r);
@@ -395,7 +408,7 @@ pub fn task_names(id: &str) -> (String, String) {
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn ensure_dirs() -> Result<(), String> {
-    for d in [records_dir(), runtime_root()] {
+    for d in [records_dir(), runtime_root(), records_config_dir()] {
         std::fs::create_dir_all(&d).map_err(|e| format!("mkdir '{}': {}", d.display(), e))?;
     }
     Ok(())

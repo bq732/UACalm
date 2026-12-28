@@ -395,7 +395,7 @@ impl App {
                 Confirm::Desktop(id)=>{ui.label(if id.is_some(){"移除本记录账户在当前桌面的权限项。请先关闭相关程序。"}else{"清理当前桌面中符合历史规则的残留权限项。请先关闭相关程序。"});}
                 Confirm::ClearLogs(id)=>{
                     if let Some(i)=self.store.find(id){ui.strong(&self.store.records[i].name);}else{allow=false;}
-                    ui.label("清除本记录的启动日志及轮转副本。此操作不可撤销。");
+                    ui.label("清除共用运行目录中的启动日志及轮转副本（所有记录共用同一份日志）。此操作不可撤销。");
                 }
             }
             });
@@ -449,19 +449,19 @@ impl App {
                     identity::admin(r)?;
                     ops::desktop_remove_sid_ace(&r.admin_sid)
                 }
-                Confirm::ClearLogs(id) => {
-                    let r = &self.store.records[self.store.find(&id).ok_or("记录不存在")?];
-                    ops::check_paths(r)?;
+                Confirm::ClearLogs(_) => {
+                    ops::check_layout()?;
+                    let runtime = store::runtime_root();
                     for base in ["session-launcher.log", "launcher-helper.log"] {
                         for suffix in ["", ".1", ".2"] {
-                            let p = r.runtime_dir().join(format!("{}{}", base, suffix));
+                            let p = runtime.join(format!("{}{}", base, suffix));
                             store::guard_path(&p)?;
                             if p.try_exists().map_err(|e| e.to_string())? {
                                 std::fs::remove_file(&p).map_err(|e| e.to_string())?;
                             }
                         }
                     }
-                    Ok("已清理本记录日志".into())
+                    Ok("已清理运行日志".into())
                 }
             }
         })();
@@ -810,7 +810,7 @@ impl App {
                             ));
                             ui.label("  • 桌面 winsta0/default 上该账户的 ACE（若无其它记录引用）");
                         }
-                        ui.label("  • 记录目录中的全部文件，以及运行目录中的程序、配置和日志");
+                        ui.label("  • 记录目录中的全部文件，以及共用运行目录中本记录的配置（records\\<id>.ini）");
                         ui.separator();
                         if rec.standard() {
                             ui.label("不涉及任何账户：删除记录不会改动账户或其登录设置。");
@@ -1252,7 +1252,8 @@ impl App {
             }else{
                 title(ui,"文件与计划任务","更新运行时和配置，恢复任务权限，按需重建任务。不会更改密码。");
                 detail(ui,"记录目录",rec.record_dir().display().to_string());
-                detail(ui,"运行目录",rec.runtime_dir().display().to_string());
+                detail(ui,"共用运行目录",store::runtime_root().display().to_string());
+                detail(ui,"运行配置",rec.config_path().display().to_string());
                 ui.separator();
                 detail(ui,"启动任务",&rec.game_task);
                 if !rec.interactive() && !rec.standard(){ui.separator();detail(ui,"凭据任务",&rec.helper_task);}
@@ -1279,7 +1280,7 @@ impl App {
                 ui.separator();
                 ui.strong("清理与恢复");
                 ui.horizontal_wrapped(|ui|{
-                    if ui.button("清理启动日志").clicked(){self.confirm=Some(Confirm::ClearLogs(rec.id.clone()));}
+                    if ui.button("清理运行日志").clicked(){self.confirm=Some(Confirm::ClearLogs(rec.id.clone()));}
                     if ui.button("清理历史桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(None));}
                     if !rec.interactive() && !rec.standard() && ui.button("清理本账户桌面权限").clicked(){self.confirm=Some(Confirm::Desktop(Some(rec.id.clone())));}
                 });

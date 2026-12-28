@@ -1,18 +1,43 @@
-//! Per-record configuration (`record.ini`) read by the three runtime executables.
+//! Per-record configuration (`<id>.ini`) read by the three shared runtime executables.
 //!
-//! Three runtime executables and record.ini live in runtime/<id>.
-//! records/<name> contains only user-supplied target files.
+//! One runtime is shared by every record:
+//!
+//!   <program dir>\
+//!       runtime\
+//!           SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
+//!           records\<id>.ini        per-record configuration (this file's subject)
+//!       records\<name>\             user-supplied target files
 //!
 //!   * `mode=password`    (default) dedicated local admin account + stored-password task A
 //!                        (LauncherHelper) + SYSTEM task B (SessionLauncher /admin /task);
 //!   * `mode=interactive` single interactive user task (SessionLauncher /self), target is
 //!                        launched directly with the user's own elevated token; `helper_task`
-//!                        is empty/unused.
+//!                        is empty/unused;
+//!   * `mode=standard`    SYSTEM task B + one-off S4U admin token for the logged-on user
+//!                        (must be in `allowed_sids`).
 //!
-//! The runtime checks both directories and binds the config to its own id.
-use std::path::Path;
+//! The runtime checks the shared runtime directory and binds the config to the record id it
+//! was asked for.
+use std::path::{Path, PathBuf};
 
-pub const RECORD_FILE: &str = "record.ini";
+/// Directory under `runtime\` holding one `<id>.ini` per record.
+pub const RECORD_CONFIG_DIR: &str = "records";
+
+/// Validate a record id (also used as the config file stem): `r` + 1..=31 hex digits.
+pub fn record_id_error(id: &str) -> Option<&'static str> {
+    if id.len() < 2 || id.len() > 32 {
+        return Some("记录 ID 长度无效");
+    }
+    if !id.starts_with('r') || !id[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("记录 ID 格式无效");
+    }
+    None
+}
+
+/// Path of a record's configuration file under `runtime\`.
+pub fn config_path(runtime: &Path, id: &str) -> PathBuf {
+    runtime.join(RECORD_CONFIG_DIR).join(format!("{}.ini", id))
+}
 
 /// A single Win32 directory component, also safe to round-trip in record.ini.
 pub fn name_error(name: &str) -> Option<&'static str> {
@@ -225,11 +250,23 @@ mod tests {
         // load() accepts a complete standard config and rejects one without allowed_sids
         let dir = std::env::temp_dir().join(format!("sl-rec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(RECORD_FILE);
+        let p = config_path(&dir, "r3");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, c.to_ini()).unwrap();
         assert!(RecordConfig::load(&p).is_ok());
         std::fs::write(&p, "id=r3\nname=n\nmode=standard\ngame_task=g\n").unwrap();
         assert!(RecordConfig::load(&p).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_ids_are_strict() {
+        assert!(record_id_error("r1a2b3c4").is_none());
+        assert!(record_id_error("r1").is_none());
+        for bad in ["", "r", "x1234", "r123g", "r../x", "r12/34", "R1234"] {
+            assert!(record_id_error(bad).is_some(), "{bad}");
+        }
+        let p = config_path(Path::new(r"C://app//runtime"), "r1a2b3c4");
+        assert_eq!(p, Path::new(r"C://app//runtime//records//r1a2b3c4.ini"));
     }
 }

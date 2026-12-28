@@ -77,10 +77,18 @@ pub fn tighten_dir(path: &Path) -> Result<(), String> {
     util::verify_admin_only_dir(path)
 }
 
+fn layout_dirs() -> [PathBuf; 3] {
+    [
+        store::records_dir(),
+        store::runtime_root(),
+        store::records_config_dir(),
+    ]
+}
+
 /// Inspect the installation without changing permissions.
 pub fn check_layout() -> Result<(), String> {
     util::verify_admin_only_dir(&store::root())?;
-    for dir in [store::records_dir(), store::runtime_root()] {
+    for dir in layout_dirs() {
         store::guard_path(&dir)?;
         if dir.try_exists().map_err(|e| e.to_string())? {
             util::verify_admin_only_dir(&dir)?;
@@ -91,10 +99,14 @@ pub fn check_layout() -> Result<(), String> {
 
 pub fn check_paths(r: &Record) -> Result<(), String> {
     check_layout()?;
-    for p in [r.runtime_dir(), r.record_dir()] {
+    for p in [r.record_dir(), r.config_path()] {
         store::guard_path(&p)?;
         if p.try_exists().map_err(|e| e.to_string())? {
-            util::verify_admin_only_dir(&p)?;
+            if p.is_dir() {
+                util::verify_admin_only_dir(&p)?;
+            } else {
+                util::verify_admin_only_file(&p)?;
+            }
         }
     }
     Ok(())
@@ -102,7 +114,7 @@ pub fn check_paths(r: &Record) -> Result<(), String> {
 
 pub fn ensure_layout() -> Result<(), String> {
     check_layout()?;
-    for dir in [store::records_dir(), store::runtime_root()] {
+    for dir in layout_dirs() {
         if !dir.try_exists().map_err(|e| e.to_string())? {
             std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
             tighten_dir(&dir)?;
@@ -134,24 +146,36 @@ pub fn check_runtime_payload() -> Result<(), String> {
     Ok(())
 }
 
-fn deploy_record_files(record: &Record) -> Result<(), String> {
-    let dir = record.record_dir();
-    let runtime = record.runtime_dir();
-    check_paths(record)?;
-    for p in [&runtime, &dir] {
-        if !p.try_exists().map_err(|e| e.to_string())? {
-            std::fs::create_dir(p).map_err(|e| e.to_string())?;
-            tighten_dir(p)?;
-        }
-    }
+/// Deploy (or refresh) the single shared runtime executables in `<program dir>\runtime`.
+/// Files already identical to the embedded payload are left untouched (they may be in use).
+pub(super) fn deploy_runtime() -> Result<(), String> {
+    ensure_layout()?;
+    let runtime = store::runtime_root();
     for (exe, bytes) in runtime_payload() {
         let dst = runtime.join(exe);
-        store::write_atomic(&dst, bytes)
-            .map_err(|e| format!("write '{}': {}", dst.display(), e))?;
+        let same = std::fs::read(&dst).is_ok_and(|b| b == bytes);
+        if !same {
+            store::write_atomic(&dst, bytes)
+                .map_err(|e| format!("write '{}': {}", dst.display(), e))?;
+        }
         util::verify_admin_only_file(&dst)?;
     }
-    util::verify_admin_only_dir(&dir)?;
     util::verify_admin_only_dir(&runtime)?;
+    util::verify_admin_only_dir(&store::records_config_dir())?;
+    Ok(())
+}
+
+/// Ensure the record's target directory exists/tightened, refresh the shared runtime and write
+/// the record's shared-runtime configuration (`runtime\records\<id>.ini`).
+fn deploy_record_files(record: &Record) -> Result<(), String> {
+    let dir = record.record_dir();
+    check_paths(record)?;
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        tighten_dir(&dir)?;
+    }
+    deploy_runtime()?;
+    util::verify_admin_only_dir(&dir)?;
     lifecycle::write_ini(record)
 }
 
@@ -350,16 +374,24 @@ pub fn desktop_cleanup_residue() -> Result<String, String> {
 // scheduled tasks
 // ---------------------------------------------------------------------------
 
-const GAME_TASK_ARGS: &str = r#"/admin /task "$(Arg0)""#;
-const INTERACTIVE_TASK_ARGS: &str = r#"/self "$(Arg0)""#;
+fn game_task_args(id: &str) -> String {
+    format!(r#"/admin /task /record {} "$(Arg0)""#, id)
+}
+fn interactive_task_args(id: &str) -> String {
+    format!(r#"/self /record {} "$(Arg0)""#, id)
+}
+fn helper_task_args(id: &str) -> String {
+    format!("/record {}", id)
+}
 
 pub fn register_helper_task(record: &Record, password: &str) -> Result<(), String> {
-    let exe = record.runtime_dir().join(HELPER_EXE);
+    let runtime = store::runtime_root();
+    let exe = runtime.join(HELPER_EXE);
     let spec = tscom::TaskSpec {
         name: record.helper_task.clone(),
         exe: util::display_path(&exe),
-        args: String::new(),
-        workdir: util::display_path(&record.runtime_dir()),
+        args: helper_task_args(&record.id),
+        workdir: util::display_path(&runtime),
         user_id: format!("{}\\{}", computer_name(), record.admin_account),
         logon_type: tscom::TASK_LOGON_PASSWORD,
         password: Some(password),
@@ -370,12 +402,13 @@ pub fn register_helper_task(record: &Record, password: &str) -> Result<(), Strin
 }
 
 pub fn register_game_task(record: &Record) -> Result<(), String> {
-    let exe = record.runtime_dir().join(LAUNCHER_EXE);
+    let runtime = store::runtime_root();
+    let exe = runtime.join(LAUNCHER_EXE);
     let base = tscom::TaskSpec {
         name: record.game_task.clone(),
         exe: util::display_path(&exe),
-        args: GAME_TASK_ARGS.to_string(),
-        workdir: util::display_path(&record.runtime_dir()),
+        args: game_task_args(&record.id),
+        workdir: util::display_path(&runtime),
         user_id: "SYSTEM".to_string(),
         logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
         password: None,
@@ -402,7 +435,8 @@ pub fn register_game_task(record: &Record) -> Result<(), String> {
 /// no triggers. Task Scheduler starts SessionLauncher.exe with the user's own elevated token;
 /// SessionLauncher (/self) then launches the target directly.
 pub fn register_interactive_task(record: &Record) -> Result<(), String> {
-    let exe = record.runtime_dir().join(LAUNCHER_EXE);
+    let runtime = store::runtime_root();
+    let exe = runtime.join(LAUNCHER_EXE);
     let mut candidates: Vec<String> =
         vec![format!("{}\\{}", computer_name(), record.admin_account)];
     if let Ok(sid) = accounts::local_sid(&record.admin_account) {
@@ -418,8 +452,8 @@ pub fn register_interactive_task(record: &Record) -> Result<(), String> {
         let spec = tscom::TaskSpec {
             name: record.game_task.clone(),
             exe: util::display_path(&exe),
-            args: INTERACTIVE_TASK_ARGS.to_string(),
-            workdir: util::display_path(&record.runtime_dir()),
+            args: interactive_task_args(&record.id),
+            workdir: util::display_path(&runtime),
             user_id: uid.clone(),
             logon_type: tscom::TASK_LOGON_INTERACTIVE_TOKEN,
             password: None,
@@ -663,7 +697,8 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
     verify_target(record, &rel_clean)?;
     let target = target_abs(record, &rel_clean)?;
     let (icon_path, icon_index) = target_icon_info(&target)?;
-    let trigger = record.runtime_dir().join(TRIGGER_EXE);
+    let runtime = store::runtime_root();
+    let trigger = runtime.join(TRIGGER_EXE);
     if !trigger.is_file() {
         return Err(format!("触发器不存在: {}", trigger.display()));
     }
@@ -671,9 +706,9 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
     let lnk_path = desktop.join(desktop_shortcut_name(&rel_clean));
     let lnk_s = util::display_path(&lnk_path);
     let trigger_s = util::display_path(&trigger);
-    let workdir = util::display_path(&record.runtime_dir());
-    // SessionTrigger takes exactly one argument; quote it so paths with spaces survive.
-    let args = format!("\"{}\"", rel_clean);
+    let workdir = util::display_path(&runtime);
+    // Shared trigger: --record <id> selects this record; quote the relative target.
+    let args = format!("--record {} \"{}\"", record.id, rel_clean);
     com::create_shortcut(&com::ShortcutSpec {
         lnk_path: &lnk_s,
         target: &trigger_s,

@@ -71,11 +71,24 @@ pub fn now_hms() -> String {
 // ---------------------------------------------------------------------------
 
 static LOGGER: OnceLock<bool> = OnceLock::new();
+static LOG_RECORD: OnceLock<String> = OnceLock::new();
 const MAX_LOG: u64 = 5 * 1024 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn init_logger(debug: bool) {
     let _ = LOGGER.set(debug);
+}
+
+/// Record id attached to subsequent audit log lines (validated hex id from the config).
+pub fn set_log_record(id: &str) {
+    let _ = LOG_RECORD.set(id.to_string());
+}
+
+fn log_suffix() -> String {
+    match LOG_RECORD.get() {
+        Some(id) => format!(" pid={} record={}", std::process::id(), id),
+        None => format!(" pid={}", std::process::id()),
+    }
 }
 
 fn plain_log_file(p: &Path) -> bool {
@@ -110,11 +123,17 @@ fn append_at(p: &Path, line: &str, limit: u64) -> std::io::Result<()> {
     writeln!(f, "{}", line)
 }
 
-pub fn helper_event(start: bool) {
+pub fn helper_event(record_id: &str, start: bool) {
     let event = if start { "helper.start" } else { "helper.exit" };
     let _ = append_at(
         &exe_dir().join("launcher-helper.log"),
-        &format!("[{}] {}", now_hms(), event),
+        &format!(
+            "[{}] {} pid={} record={}",
+            now_hms(),
+            event,
+            std::process::id(),
+            record_id
+        ),
         MAX_LOG,
     );
 }
@@ -159,7 +178,7 @@ pub fn log(msg: &str) {
     let Some(key) = audit_event(msg, debug) else {
         return;
     };
-    let line = format!("[{}] {} pid={}", now_hms(), key, std::process::id());
+    let line = format!("[{}] {}{}", now_hms(), key, log_suffix());
     if let Ok(_lock) = LOCK.lock() {
         let _ = append_at(&exe_dir().join("session-launcher.log"), &line, MAX_LOG);
     }
@@ -634,29 +653,31 @@ fn plain_entry(path: &Path, directory: bool) -> Result<(), String> {
     }
 }
 
-fn load_bound_record(runtime: &Path) -> Result<(PathBuf, crate::record::RecordConfig), String> {
-    use crate::record::{name_error, RecordConfig, RECORD_FILE};
-    let id = runtime
+fn load_bound_record(
+    runtime: &Path,
+    id: &str,
+) -> Result<(PathBuf, crate::record::RecordConfig), String> {
+    use crate::record::{config_path, name_error, record_id_error, RecordConfig, RECORD_CONFIG_DIR};
+    if let Some(reason) = record_id_error(id) {
+        return Err(format!("invalid record id '{}': {}", id, reason));
+    }
+    if !runtime
         .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("Invalid runtime id")?;
-    let base = runtime
-        .parent()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
-        })
-        .ok_or("Invalid runtime directory")?;
-    let install = base.parent().ok_or("Missing installation directory")?;
+        .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
+    {
+        return Err("Invalid runtime directory".into());
+    }
+    let install = runtime.parent().ok_or("Missing installation directory")?;
+    let configs = runtime.join(RECORD_CONFIG_DIR);
     let records = install.join("records");
-    for dir in [install, base, runtime, &records] {
+    for dir in [install, runtime, &configs, &records] {
         plain_entry(dir, true)?
     }
-    let ini = runtime.join(RECORD_FILE);
+    let ini = config_path(runtime, id);
     plain_entry(&ini, false)?;
     let config = RecordConfig::load(&ini)?;
-    if config.id != id {
-        return Err("Record id does not match runtime directory".into());
+    if !config.id.eq_ignore_ascii_case(id) {
+        return Err("Record id does not match configuration file name".into());
     }
     if let Some(reason) = name_error(&config.name) {
         return Err(reason.into());
@@ -666,20 +687,22 @@ fn load_bound_record(runtime: &Path) -> Result<(PathBuf, crate::record::RecordCo
     Ok((dir, config))
 }
 
-fn current_record() -> Result<(PathBuf, crate::record::RecordConfig), String> {
+/// Directory holding the running runtime executable (canonicalized).
+fn runtime_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|e| e.to_string())?;
-    load_bound_record(exe.parent().ok_or("Missing runtime directory")?)
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "Missing runtime directory".into())
 }
 
-pub fn ensure_record_dir() -> Result<crate::record::RecordConfig, String> {
-    current_record().map(|(_, cfg)| cfg)
-}
-
-// Recheck the binding before lookup. Never use an old name after it has been reused.
-fn record_target_dir() -> Result<PathBuf, String> {
-    current_record().map(|(dir, _)| dir)
+/// Hard location gate for the shared runtime: the exe's directory must be `<install>\runtime`
+/// with admin-only-writable `<install>`, `runtime`, `runtime\records` (no reparse points), and
+/// `runtime\records\<id>.ini` must be admin-only writable, complete and bound to `id`.
+/// Returns the record's target directory (`<install>\records\<name>`) and its configuration.
+pub fn load_record_config(id: &str) -> Result<(PathBuf, crate::record::RecordConfig), String> {
+    load_bound_record(&runtime_dir()?, id)
 }
 
 /// Strip the `\\?\` verbatim prefix added by canonicalize() for display / CreateProcess.
@@ -732,15 +755,14 @@ fn is_inside(base: &Path, child: &Path) -> bool {
     c.len() > b.len() && b.iter().zip(c.iter()).all(|(x, y)| x == y)
 }
 
-/// Validate `rel` (relative to this record's directory) and resolve it to a real, existing file
-/// that canonically stays inside that folder and is a `.exe` or `.lnk`.
+/// Validate `rel` (relative to the record's target directory) and resolve it to a real,
+/// existing file that canonically stays inside that folder and is a `.exe` or `.lnk`.
 /// Returns (canonical path, trimmed relative path as supplied).
-pub fn resolve_target(rel: &str) -> Result<(PathBuf, String), String> {
+pub fn resolve_target_in(tdir: &Path, rel: &str) -> Result<(PathBuf, String), String> {
     let rel = check_rel_lexical(rel)?;
-    let tdir = record_target_dir()?;
-    let tdir_s = display_path(&tdir);
+    let tdir_s = display_path(tdir);
     let base =
-        std::fs::canonicalize(&tdir).map_err(|e| format!("cannot access '{}': {}", tdir_s, e))?;
+        std::fs::canonicalize(tdir).map_err(|e| format!("cannot access '{}': {}", tdir_s, e))?;
     verify_admin_only_dir(&base).map_err(|e| {
         format!(
             "Record directory rejected (must be admin-only writable): {}",
@@ -771,13 +793,6 @@ pub fn resolve_target(rel: &str) -> Result<(PathBuf, String), String> {
         ));
     }
     Ok((canon, rel.to_string()))
-}
-
-/// Relative paths of all `.exe` / `.lnk` files under record folder (for the trigger's usage text).
-pub fn list_targets() -> Vec<String> {
-    record_target_dir()
-        .map(|p| list_targets_in(&p))
-        .unwrap_or_default()
 }
 
 pub fn list_targets_in(base: &Path) -> Vec<String> {
@@ -1384,14 +1399,14 @@ mod tests {
 
     #[test]
     #[ignore = "uses a dedicated admin-owned Windows Sandbox fixture"]
-    fn named_record_runtime_binding() {
+    fn shared_runtime_record_binding() {
         use std::fs;
         let root = std::env::current_exe()
             .unwrap()
             .parent()
             .unwrap()
             .to_path_buf();
-        assert!(root.starts_with(r"C:\Program Files"));
+        assert!(root.starts_with(r"C://Program Files"));
         assert!(root
             .file_name()
             .unwrap()
@@ -1400,16 +1415,19 @@ mod tests {
             .starts_with("LoginQa"));
         let fixture = root.join("binding-test");
         fs::create_dir(&fixture).unwrap();
-        let runtime = fixture.join("runtime").join("r100");
-        fs::create_dir_all(&runtime).unwrap();
+        let runtime = fixture.join("runtime");
+        fs::create_dir_all(runtime.join("records")).unwrap();
         let named = fixture.join("records").join("示例 A");
         fs::create_dir_all(&named).unwrap();
-        let ini = runtime.join(crate::record::RECORD_FILE);
-        let write = |id: &str, name: &str| {
-            fs::write(&ini,format!("id={id}\nname={name}\nmode=interactive\nadmin_account=sample\ngame_task=sample\n")).unwrap();
+        let write_file = |file: &str, id: &str, name: &str| {
+            fs::write(
+                runtime.join("records").join(file),
+                format!("id={id}\nname={name}\nmode=interactive\nadmin_account=sample\ngame_task=sample\n"),
+            )
+            .unwrap();
         };
-        write("r100", "示例 A");
-        assert_eq!(load_bound_record(&runtime).unwrap().0, named);
+        write_file("r100.ini", "r100", "示例 A");
+        assert_eq!(load_bound_record(&runtime, "r100").unwrap().0, named);
         assert!(list_targets_in(&named).is_empty());
         let nested = Path::new(r"1\2\3\4\5");
         fs::create_dir_all(named.join(nested)).unwrap();
@@ -1417,29 +1435,31 @@ mod tests {
         fs::write(named.join(nested).join("b.lnk"), b"fixture").unwrap();
         let moved = fixture.join("records").join("新名称");
         fs::rename(&named, &moved).unwrap();
-        assert!(load_bound_record(&runtime).is_err());
-        for (id, name) in [
-            ("r101", "新名称"),
-            ("r100", ".."),
-            ("r100", r"..\runtime"),
-            ("r100", "NUL.dll"),
-        ] {
-            write(id, name);
-            assert!(load_bound_record(&runtime).is_err());
+        assert!(load_bound_record(&runtime, "r100").is_err());
+        // id mismatch between file name and id= field / invalid ids / invalid names
+        write_file("r100.ini", "r101", "新名称");
+        assert!(load_bound_record(&runtime, "r100").is_err());
+        for bad in ["", "r", "x100", "../r100", "r10/0"] {
+            assert!(load_bound_record(&runtime, bad).is_err(), "{bad}");
         }
-        write("r100", "新名称");
-        let dir = load_bound_record(&runtime).unwrap().0;
+        for name in ["..", r"..\runtime", "NUL.dll"] {
+            write_file("r100.ini", "r100", name);
+            assert!(load_bound_record(&runtime, "r100").is_err());
+        }
+        write_file("r101.ini", "r101", "新名称");
+        let dir = load_bound_record(&runtime, "r101").unwrap().0;
         assert_eq!(dir, moved);
         assert_eq!(list_targets_in(&dir), [r"1\2\3\4\5\b.lnk", "a.exe"]);
         fs::remove_file(moved.join("a.exe")).unwrap();
         fs::remove_file(moved.join(nested).join("b.lnk")).unwrap();
-        fs::remove_file(ini).unwrap();
+        fs::remove_file(runtime.join("records").join("r100.ini")).unwrap();
+        fs::remove_file(runtime.join("records").join("r101.ini")).unwrap();
         for sub in nested.ancestors() {
             fs::remove_dir(moved.join(sub)).unwrap();
         }
         fs::remove_dir(moved.parent().unwrap()).unwrap();
+        fs::remove_dir(runtime.join("records")).unwrap();
         fs::remove_dir(&runtime).unwrap();
-        fs::remove_dir(runtime.parent().unwrap()).unwrap();
         fs::remove_dir(fixture).unwrap();
     }
 

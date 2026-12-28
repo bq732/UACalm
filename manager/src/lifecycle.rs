@@ -187,7 +187,8 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         created_at: store::now_string(),
     };
 
-    for path in [record.record_dir(), record.runtime_dir()] {
+    {
+        let path = record.record_dir();
         store::guard_path(&path)?;
         if path.try_exists().map_err(|e| e.to_string())? {
             return Err(format!(
@@ -247,7 +248,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
     let mut registered = Vec::new();
     let mut created = false;
     let mut deployed = false;
-    let mut runtime_created = false;
+    let mut ini_written = false;
     let mut undo = login_policy::Undo::default();
     let result = (|| -> Result<Record, String> {
         let password = if is_new {
@@ -268,9 +269,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         std::fs::create_dir(record.record_dir()).map_err(|e| e.to_string())?;
         deployed = true;
         tighten_dir(&record.record_dir())?;
-        std::fs::create_dir(record.runtime_dir()).map_err(|e| e.to_string())?;
-        runtime_created = true;
-        tighten_dir(&record.runtime_dir())?;
+        ini_written = true;
         deploy_record_files(&record)?;
         if interactive {
             register_interactive_task(&record)?;
@@ -300,11 +299,15 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
             let policy_result = undo.rollback(&record);
             let cleanup = (|| -> Result<(), String> {
                 remove_tasks(&registered, tscom::task_exists, tscom::delete_task)?;
-                if runtime_created {
-                    accounts::remove_dir_tree_no_follow(&record.runtime_dir())?;
-                }
                 if deployed {
                     accounts::remove_dir_tree_no_follow(&record.record_dir())?;
+                }
+                if ini_written {
+                    let cfg = record.config_path();
+                    store::guard_path(&cfg)?;
+                    if cfg.try_exists().map_err(|e| e.to_string())? {
+                        std::fs::remove_file(&cfg).map_err(|e| e.to_string())?;
+                    }
                 }
                 if created {
                     identity::admin(&record)?;
@@ -499,7 +502,7 @@ fn restore_update(old: &Record, Attempted { acl, ini, policy, moved }: Attempted
 }
 // Never merge two folders or take ownership of a pre-existing destination.
 fn verify_directory_owner(r: &Record) -> Result<(), String> {
-    let p = r.runtime_dir().join(session_launcher::record::RECORD_FILE);
+    let p = r.config_path();
     store::guard_path(&p)?;
     util::verify_admin_only_file(&p)?;
     let cfg = session_launcher::record::RecordConfig::load(&p)?;
@@ -550,7 +553,14 @@ fn recover_rename(store: &mut Store, r: &mut Record) -> Result<(), String> {
     store.put(r.clone())
 }
 pub(super) fn write_ini(r: &Record) -> Result<(), String> {
-    let p = r.runtime_dir().join(session_launcher::record::RECORD_FILE);
+    let dir = store::records_config_dir();
+    store::guard_path(&dir)?;
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        tighten_dir(&dir)?;
+    }
+    util::verify_admin_only_dir(&dir)?;
+    let p = r.config_path();
     store::write_atomic(&p, r.config().to_ini().as_bytes())?;
     util::verify_admin_only_file(&p)
 }
@@ -762,8 +772,12 @@ pub fn delete_record(
         desktop_remove_sid_ace(&rec.admin_sid)?;
     }
     accounts::remove_dir_tree_no_follow(&rec.record_dir())?;
-    accounts::remove_dir_tree_no_follow(&rec.runtime_dir())?;
-    let mut msgs = vec!["已确认任务、记录目录和运行目录不存在".into()];
+    let cfg_path = rec.config_path();
+    store::guard_path(&cfg_path)?;
+    if cfg_path.try_exists().map_err(|e| e.to_string())? {
+        std::fs::remove_file(&cfg_path).map_err(|e| e.to_string())?;
+    }
+    let mut msgs = vec!["已确认任务、记录目录和运行配置不存在".into()];
     if owned {
         if present {
             identity::admin(&rec)?;

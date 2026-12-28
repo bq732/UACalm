@@ -5,19 +5,23 @@
 
 //! SessionLauncher.exe — hardened Rust reimplementation of Kidades/SessionLauncher.
 //!
+//! One shared executable in `<program dir>\runtime\`; the record is selected by `/record <id>`
+//! and its configuration lives in `<program dir>\runtime\records\<id>.ini`.
+//!
 //! Started by the record's SYSTEM scheduled task (no trigger), whose action arguments end
 //! with `"$(Arg0)"`:
-//!   SessionLauncher.exe /admin /task /debug "$(Arg0)"
+//!   SessionLauncher.exe /admin /task /record <id> /debug "$(Arg0)"
 //!
 //! SessionTrigger.exe (standard user) calls `IRegisteredTask::Run(<payload>)`; Task
 //! Scheduler substitutes it for `$(Arg0)`, so the target is passed directly in the command
 //! line — no spool file involved.
 //!
 //! Hardening rules:
-//!   * the executable's own directory (the runtime directory) must be admin-only writable,
-//!     and `record.ini` in it defines the admin account and the task names (no fixed
-//!     install path, nothing sensitive is taken from the command line);
-//!   * only `/admin /task [/debug]` plus exactly ONE positional payload argument;
+//!   * the executable's own directory must be `<install>\runtime` and admin-only writable,
+//!     with `runtime\records\<id>.ini` (admin-only writable) defining the mode, admin account
+//!     and task names (no fixed install path, nothing sensitive is taken from the command line);
+//!   * the record id is strictly validated (`r` + hex) before any config lookup;
+//!   * only `/admin /task /record <id> [/debug]` plus exactly ONE positional payload argument;
 //!   * the payload is "<relative target>|<expanded program path>|<expanded working dir>";
 //!     the relative target must resolve to an existing `.exe` or `.lnk` that canonically
 //!     stays inside the named record folder;
@@ -48,7 +52,10 @@ use session_launcher::win::*;
 
 const HELPER_NAME: &str = "LauncherHelper.exe";
 
-fn parse_request(positional: &[String]) -> Option<(std::path::PathBuf, String, LaunchSpec)> {
+fn parse_request(
+    positional: &[String],
+    target_dir: &std::path::Path,
+) -> Option<(std::path::PathBuf, String, LaunchSpec)> {
     let parts: Vec<&str> = positional[0].split('|').collect();
     if parts.len() != 3 {
         log(&format!(
@@ -57,7 +64,7 @@ fn parse_request(positional: &[String]) -> Option<(std::path::PathBuf, String, L
         ));
         return None;
     }
-    let (target_path, rel) = match resolve_target(parts[0]) {
+    let (target_path, rel) = match resolve_target_in(target_dir, parts[0]) {
         Ok(v) => v,
         Err(e) => {
             log(&format!("ERROR: rejected target '{}': {}", parts[0], e));
@@ -76,20 +83,12 @@ fn parse_request(positional: &[String]) -> Option<(std::path::PathBuf, String, L
 }
 
 fn main() {
-    // Hard location gate + per-record config (record.ini drives mode / admin / task names).
-    let cfg = match ensure_record_dir() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "ERROR: {}", e);
-            std::process::exit(2);
-        }
-    };
-
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     let mut admin = false;
     let mut self_mode = false;
     let mut debug = false;
+    let mut record_id: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut bad: Option<String> = None;
 
@@ -104,6 +103,17 @@ fn main() {
             self_mode = true;
         } else if s.eq_ignore_ascii_case("/debug") {
             debug = true;
+        } else if s.eq_ignore_ascii_case("/record") {
+            if i + 1 >= args.len() {
+                bad = Some("/record requires a record id".to_string());
+                break;
+            }
+            i += 1;
+            let id = args[i].to_string_lossy().into_owned();
+            if record_id.replace(id).is_some() {
+                bad = Some("duplicate /record option".to_string());
+                break;
+            }
         } else if s.eq_ignore_ascii_case("/?")
             || s.eq_ignore_ascii_case("-h")
             || s.eq_ignore_ascii_case("--help")
@@ -127,11 +137,27 @@ fn main() {
         return;
     }
 
+    // Hard location gate + per-record config (runtime\records\<id>.ini drives mode / admin /
+    // task names). The record id comes from the admin-defined task action arguments.
+    let Some(id) = record_id else {
+        log("ERROR: /record <id> is required. Start through the record's scheduled task.");
+        print_usage(is_system());
+        return;
+    };
+    let (target_dir, cfg) = match load_record_config(&id) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "ERROR: {}", e);
+            std::process::exit(2);
+        }
+    };
+    set_log_record(&cfg.id);
+
     // Interactive self-elevation mode: Task Scheduler starts THIS process with the logged-on
     // admin user's own elevated token (LogonType InteractiveToken + highest privileges).
     // There is no SYSTEM task and no helper; we launch the validated target directly.
     if cfg.is_interactive() {
-        run_interactive(&cfg, self_mode, admin, &positional);
+        run_interactive(&cfg, &target_dir, self_mode, admin, &positional);
         return;
     }
     if self_mode {
@@ -163,7 +189,7 @@ fn main() {
     // $(Arg0) carries: "<relative target>|<expanded program path>|<expanded working dir or empty>".
     // '|' cannot appear in Windows paths, so the payload is unambiguous. Environment variables
     // must already have been expanded by SessionTrigger (as PR); any '%' left here is refused.
-    let Some((target_path, rel, spec)) = parse_request(&positional) else {
+    let Some((target_path, rel, spec)) = parse_request(&positional, &target_dir) else {
         return;
     };
     if cfg.is_standard() {
@@ -877,7 +903,13 @@ fn account_name_matches(full: &str, want: &str) -> bool {
     full.eq_ignore_ascii_case(want) || short.eq_ignore_ascii_case(want)
 }
 
-fn run_interactive(cfg: &RecordConfig, self_mode: bool, admin_flag: bool, positional: &[String]) {
+fn run_interactive(
+    cfg: &RecordConfig,
+    target_dir: &std::path::Path,
+    self_mode: bool,
+    admin_flag: bool,
+    positional: &[String],
+) {
     if !self_mode {
         log("ERROR: interactive-mode record: this executable must be started by its scheduled task (/self \"$(Arg0)\").");
         return;
@@ -907,7 +939,7 @@ fn run_interactive(cfg: &RecordConfig, self_mode: bool, admin_flag: bool, positi
         ));
         return;
     }
-    let Some((target_path, rel, spec)) = parse_request(positional) else {
+    let Some((target_path, rel, spec)) = parse_request(positional, target_dir) else {
         return;
     };
     log(&format!(
@@ -1518,45 +1550,56 @@ fn print_usage(system: bool) {
         out.push_str("ERROR: You are NOT running as SYSTEM. This utility can only work when running under SYSTEM.\n");
         out.push_str("       Start it through the record's SYSTEM scheduled task (or SessionTrigger.exe).\n\n");
     }
-    out.push_str("Usage:\n");
-    out.push_str("  password mode   : SessionLauncher.exe /admin /task \"$(Arg0)\" [/debug]   (SYSTEM task)\n");
-    out.push_str("  interactive mode: SessionLauncher.exe /self \"$(Arg0)\" [/debug]           (interactive task)\n\n");
-    out.push_str("Notes:\n");
+    out.push_str("Usage://n");
+    out.push_str("  password mode   : SessionLauncher.exe /admin /task /record <id> \"$(Arg0)\" [/debug]   (SYSTEM task)\n");
+    out.push_str("  standard mode   : SessionLauncher.exe /admin /task /record <id> \"$(Arg0)\" [/debug]   (SYSTEM task, S4U)\n");
+    out.push_str("  interactive mode: SessionLauncher.exe /self /record <id> \"$(Arg0)\" [/debug]           (interactive task)\n\n");
+    out.push_str("Notes://n");
     out.push_str(
         "  * There is no fixed install directory: the exe may live anywhere, but its own\n",
     );
     out.push_str(
-        "    directory (the runtime directory) must be admin-only writable and must contain\n",
+        "    directory must be the shared runtime directory (\"runtime\") and admin-only\n",
     );
     out.push_str(
-        "    record.ini next to the exe (also admin-only writable), otherwise it refuses to run.\n",
+        "    writable, with admin-only-writable records\\<id>.ini (record configuration) and\n",
     );
     out.push_str(
-        "  * record.ini supplies the mode, the admin account, the helper task name and the game\n",
+        "    an admin-only-writable <install>\\records\\<name> target directory, otherwise\n",
     );
-    out.push_str("    task name (never taken from command line arguments).\n");
+    out.push_str("    it refuses to run. The record id is validated (r + hex) before lookup.\n");
+    out.push_str(
+        "  * records\\<id>.ini supplies the mode, the admin account, the helper task name and the\n",
+    );
+    out.push_str("    game task name (never taken from command line arguments).\n");
     out.push_str(
         "  * /self (interactive mode): the record's single task runs SessionLauncher.exe as the\n",
     );
     out.push_str(
         "    logged-on admin account with highest privileges and InteractiveToken; this process\n",
     );
-    out.push_str("    then checks that its own token is elevated and belongs to record.ini's admin_account\n");
+    out.push_str("    then checks that its own token is elevated and belongs to the record's admin_account\n");
     out.push_str("    and launches the target directly with CreateProcess (inherits its elevated token).\n\n");
     out.push_str("  * password mode: /admin /task duplicates the token of the helper task's\n");
     out.push_str(
-        "    LauncherHelper.exe, LoadUserProfile, patches the desktop ACL and starts the target.\n",
+        "    LauncherHelper.exe (started with /record <id>), LoadUserProfile, patches the desktop\n",
     );
+    out.push_str("    ACL and starts the target.\n");
+    out.push_str("  * standard mode: /admin /task performs a one-off S4U logon of the active session's\n");
+    out.push_str(
+        "    user (must be listed in the record's allowed_sids) with Administrators added to that\n",
+    );
+    out.push_str("    token, then starts the target as the user with the elevated token.\n");
     out.push_str("  * The task's action arguments must end with  \"$(Arg0)\"  (quoted).\n");
-    out.push_str("    SessionTrigger.exe (standard user) calls IRegisteredTask::Run(<payload>);\n");
+    out.push_str("    SessionTrigger.exe --record <id> <target> (standard user) calls\n");
     out.push_str(
-        "    Task Scheduler substitutes it for $(Arg0), so the target arrives directly on this\n",
+        "    IRegisteredTask::Run(<payload>); Task Scheduler substitutes it for $(Arg0), so the\n",
     );
-    out.push_str("    command line. Its first field must be a path RELATIVE to the named record\n");
+    out.push_str("    target arrives directly on this command line. Its first field must be a path\n");
     out.push_str(
-        "    directory (e.g. 原神.lnk); only existing .exe / .lnk files resolving inside that\n",
+        "    RELATIVE to the record directory (e.g. 原神.lnk); only existing .exe / .lnk files\n",
     );
-    out.push_str("    folder are accepted.\n");
+    out.push_str("    resolving inside that folder are accepted.\n");
     out.push_str(
         "  * Shortcuts (.lnk) are resolved by this program itself (IShellLinkW). The resolved\n",
     );
@@ -1573,7 +1616,8 @@ fn print_usage(system: bool) {
     out.push_str(
         "    program never expands them and rejects any '%' left in the received paths.\n\n",
     );
-    out.push_str("Options:\n");
-    out.push_str("  /debug            Append the log to session-launcher.log next to this exe.\n");
+    out.push_str("Options://n");
+    out.push_str("  /record <id>      Select the record (required; config runtime\\records\\<id>.ini).\n");
+    out.push_str("  /debug            Append the log to session-launcher.log in the runtime directory.\n");
     let _ = write!(std::io::stdout(), "{}", out);
 }

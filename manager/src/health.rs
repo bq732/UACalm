@@ -1,11 +1,10 @@
 use super::*;
 // A failed query must never be interpreted as a missing or outdated definition.
 fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String> {
-    let (name, exe, args, logon, expected) = if helper {
+    let (name, exe, logon, expected) = if helper {
         (
             &rec.helper_task,
             HELPER_EXE,
-            "",
             tscom::TASK_LOGON_PASSWORD,
             rec.admin_sid.as_str(),
         )
@@ -13,7 +12,6 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
         (
             &rec.game_task,
             LAUNCHER_EXE,
-            INTERACTIVE_TASK_ARGS,
             tscom::TASK_LOGON_INTERACTIVE_TOKEN,
             rec.admin_sid.as_str(),
         )
@@ -21,11 +19,18 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
         (
             &rec.game_task,
             LAUNCHER_EXE,
-            GAME_TASK_ARGS,
             tscom::TASK_LOGON_SERVICE_ACCOUNT,
             "S-1-5-18",
         )
     };
+    let args = if helper {
+        helper_task_args(&rec.id)
+    } else if rec.interactive() {
+        interactive_task_args(&rec.id)
+    } else {
+        game_task_args(&rec.id)
+    };
+    let runtime = store::runtime_root();
     if !tscom::task_exists(name)? {
         return Ok(Some(format!("{name} 不存在")));
     }
@@ -43,10 +48,10 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
     }
     if !info
         .path
-        .eq_ignore_ascii_case(&util::display_path(&rec.runtime_dir().join(exe)))
+        .eq_ignore_ascii_case(&util::display_path(&runtime.join(exe)))
         || !info
             .workdir
-            .eq_ignore_ascii_case(&util::display_path(&rec.runtime_dir()))
+            .eq_ignore_ascii_case(&util::display_path(&runtime))
         || info.args != args
     {
         return Ok(Some(format!(
@@ -103,7 +108,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         Err(e) => push(false, format!("程序目录 ACL 异常: {}", e)),
     }
 
-    // dir + ini + exes
+    // record target directory
     let dir = record.record_dir();
     if dir.is_dir() {
         push(true, format!("记录目录存在: {}", dir.display()));
@@ -114,8 +119,22 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     } else {
         push(false, format!("记录目录缺失: {}", dir.display()));
     }
-    let runtime = record.runtime_dir();
-    let ini = runtime.join(session_launcher::record::RECORD_FILE);
+
+    // shared runtime directory + per-record config + shared executables
+    let runtime = store::runtime_root();
+    match util::verify_admin_only_dir(&runtime) {
+        Ok(()) => push(
+            true,
+            format!("共用运行目录 '{}' 仅管理员可写", runtime.display()),
+        ),
+        Err(e) => push(false, format!("共用运行目录 ACL 异常: {}", e)),
+    }
+    let configs = store::records_config_dir();
+    match util::verify_admin_only_dir(&configs) {
+        Ok(()) => push(true, "运行配置目录仅管理员可写".to_string()),
+        Err(e) => push(false, format!("运行配置目录 ACL 异常: {}", e)),
+    }
+    let ini = record.config_path();
     if ini.is_file() {
         match session_launcher::record::RecordConfig::load(&ini) {
             Ok(c) => {
@@ -130,25 +149,28 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
                 push(
                     same,
                     if same {
-                        "record.ini 与记录一致".to_string()
+                        "运行配置与记录一致".to_string()
                     } else {
-                        "record.ini 内容与记录不一致（请执行全面修复）".to_string()
+                        "运行配置内容与记录不一致（请执行全面修复）".to_string()
                     },
                 );
             }
-            Err(e) => push(false, format!("record.ini 读取失败: {}", e)),
+            Err(e) => push(false, format!("运行配置读取失败: {}", e)),
         }
     } else {
-        push(false, "record.ini 缺失".to_string());
+        push(false, format!("运行配置缺失: {}", ini.display()));
     }
     for (exe, bytes) in runtime_payload() {
         let p = runtime.join(exe);
         match std::fs::read(&p) {
             Ok(b) if b == bytes && util::verify_admin_only_file(&p).is_ok() => {
-                push(true, format!("{} 与内置版本一致", exe))
+                push(true, format!("共用运行时 {} 与内置版本一致", exe))
             }
-            Ok(_) => push(false, format!("{} 内容或权限异常，请执行全面修复", exe)),
-            Err(e) => push(false, format!("{} 无法读取：{}", exe, e)),
+            Ok(_) => push(
+                false,
+                format!("共用运行时 {} 内容或权限异常，请执行全面修复", exe),
+            ),
+            Err(e) => push(false, format!("共用运行时 {} 无法读取：{}", exe, e)),
         }
     }
 
