@@ -60,7 +60,7 @@ const OVERVIEW_CARDS: [(&str, &str, &str, &str, bool, u8); 2] = [
 ];
 
 const S4U_NOTICE: &str =
-    "提示：自动提权模式下，标准用户提权后需要访问网络共享 / 远程认证时，S4U 令牌不带用户凭据，无法通过这些认证；可改用「专用管理员账户」模式，或以管理员账户登录后触发。";
+    "提示：自动提权模式下，标准用户提权后需要访问网络共享 / 远程认证时，S4U 令牌不带用户凭据，无法通过这些认证；当前登录账户本身就是管理员账户时无此限制，也可改用「专用管理员账户」模式。";
 
 fn main() {
     // Require elevation: relaunch via UAC when started as a filtered token.
