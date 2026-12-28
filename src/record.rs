@@ -1,45 +1,35 @@
-//! Per-record configuration (`<id>.ini`) read by the three shared runtime executables.
+//! Shared record configuration.
 //!
-//! One runtime is shared by every record:
+//! `records.json` in the program directory is the single source of truth for every record
+//! (records are keyed by their unique record name):
 //!
 //!   <program dir>\
+//!       ElevatorManager.exe
+//!       records.json                  all records (private: read/write only by admin/SYSTEM)
+//!       records\<name>\               user-supplied target files
 //!       runtime\
-//!           SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
-//!           records\<id>.ini        per-record configuration (this file's subject)
-//!       records\<name>\             user-supplied target files
+//!           SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe   (shared)
+//!           keys\<name>.key           per-record launch capability (readable only by the
+//!                                     record's allowed users + admin/SYSTEM)
 //!
-//!   * `mode=password`    (default) dedicated local admin account + stored-password task A
-//!                        (LauncherHelper) + SYSTEM task B (SessionLauncher /admin /task);
-//!   * `mode=interactive` single interactive user task (SessionLauncher /self), target is
-//!                        launched directly with the user's own elevated token; `helper_task`
-//!                        is empty/unused;
-//!   * `mode=standard`    SYSTEM task B + one-off S4U admin token for the logged-on user
-//!                        (must be in `allowed_sids`).
-//!
-//! The runtime checks the shared runtime directory and binds the config to the record id it
-//! was asked for.
+//! One global SYSTEM task (`Elevate-Game`) serves every password / standard-mode record;
+//! password-mode records additionally have their own per-record token-host task, and
+//! interactive records keep their own per-user task.
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Directory under `runtime\` holding one `<id>.ini` per record.
-pub const RECORD_CONFIG_DIR: &str = "records";
+pub const STORE_FILE: &str = "records.json";
+pub const KEY_DIR: &str = "keys";
+/// One global SYSTEM task shared by all password / standard-mode records (parallel allowed).
+pub const GLOBAL_GAME_TASK: &str = "Elevate-Game";
+pub const AUTHENTICATED_USERS_SID: &str = "S-1-5-11";
+pub const STORE_FORMAT: u32 = 3;
 
-/// Validate a record id (also used as the config file stem): `r` + 1..=31 hex digits.
-pub fn record_id_error(id: &str) -> Option<&'static str> {
-    if id.len() < 2 || id.len() > 32 {
-        return Some("记录 ID 长度无效");
-    }
-    if !id.starts_with('r') || !id[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some("记录 ID 格式无效");
-    }
-    None
-}
+pub const MODE_PASSWORD: &str = "password";
+pub const MODE_INTERACTIVE: &str = "interactive";
+pub const MODE_STANDARD: &str = "standard";
 
-/// Path of a record's configuration file under `runtime\`.
-pub fn config_path(runtime: &Path, id: &str) -> PathBuf {
-    runtime.join(RECORD_CONFIG_DIR).join(format!("{}.ini", id))
-}
-
-/// A single Win32 directory component, also safe to round-trip in record.ini.
+/// A single Win32 directory component, also safe as a key file stem.
 pub fn name_error(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
         return Some("请填写记录名称");
@@ -80,30 +70,59 @@ pub fn name_error(name: &str) -> Option<&'static str> {
     None
 }
 
-pub const MODE_PASSWORD: &str = "password";
-pub const MODE_INTERACTIVE: &str = "interactive";
-pub const MODE_STANDARD: &str = "standard";
-
-#[derive(Clone, Debug)]
-pub struct RecordConfig {
-    pub id: String,
-    pub name: String,
-    /// Dedicated / existing admin account that owns the elevated token (or, in interactive
-    /// mode, the logged-on admin account whose elevated token runs the target).
-    pub admin_account: String,
-    /// Scheduled task that starts LauncherHelper.exe on demand (password mode only).
-    pub helper_task: String,
-    /// SYSTEM scheduled task (password mode) or the single interactive task (interactive mode)
-    /// that SessionTrigger asks Task Scheduler to run.
-    pub game_task: String,
-    /// `password`, `interactive` or `standard`.
-    pub mode: String,
-    /// Standard mode: SIDs of the allowed standard users (who may have this record's target
-    /// started elevated as themselves with Administrators added to a one-off S4U logon token).
-    pub allowed_sids: Vec<String>,
+/// Validate a record id: `r` + 1..=31 hex digits (used for the per-record helper task name).
+pub fn record_id_error(id: &str) -> Option<&'static str> {
+    if id.len() < 2 || id.len() > 32 {
+        return Some("记录 ID 长度无效");
+    }
+    if !id.starts_with('r') || !id[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("记录 ID 格式无效");
+    }
+    None
 }
 
-impl RecordConfig {
+/// A non-empty launch key (hex string generated by the manager).
+pub fn valid_launch_key(key: &str) -> bool {
+    key.len() >= 32 && key.len() <= 256 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Capability file readable by the record's allowed users (and admin/SYSTEM).
+pub fn key_path(runtime: &Path, name: &str) -> PathBuf {
+    runtime.join(KEY_DIR).join(format!("{}.key", name))
+}
+
+/// Minimal store view parsed by the runtime/trigger/helper. Unknown manager-only fields are
+/// ignored by serde; the manager writes the full record objects.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct StoreFile {
+    pub version: u32,
+    #[serde(default)]
+    pub records: Vec<RecordEntry>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct RecordEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub admin_account: String,
+    #[serde(default)]
+    pub admin_sid: String,
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    #[serde(default)]
+    pub allowed_sids: Vec<String>,
+    #[serde(default)]
+    pub helper_task: String,
+    #[serde(default)]
+    pub game_task: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub launch_key: String,
+}
+
+impl RecordEntry {
     pub fn is_interactive(&self) -> bool {
         self.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
     }
@@ -112,104 +131,99 @@ impl RecordConfig {
         self.mode.eq_ignore_ascii_case(MODE_STANDARD)
     }
 
-    /// Parse a simple `key=value` file (UTF-8, `#` comments, unknown keys ignored).
-    /// Missing keys stay empty/default; `load` rejects incomplete configs.
-    pub fn parse(s: &str) -> RecordConfig {
-        let mut c = RecordConfig {
-            id: String::new(),
-            name: String::new(),
-            admin_account: String::new(),
-            helper_task: String::new(),
-            game_task: String::new(),
-            mode: MODE_PASSWORD.to_string(),
-            allowed_sids: Vec::new(),
+    pub fn is_password(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(MODE_PASSWORD)
+    }
+
+    /// Strict validation of the fields the runtime relies on.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(reason) = record_id_error(&self.id) {
+            return Err(format!("记录 ID 无效: {}", reason));
+        }
+        if let Some(reason) = name_error(&self.name) {
+            return Err(format!("记录名称无效: {}", reason));
+        }
+        if !self.is_interactive() && !self.is_standard() && !self.is_password() {
+            return Err(format!("记录 {} 的模式无效: '{}'", self.id, self.mode));
+        }
+        if !valid_launch_key(&self.launch_key) {
+            return Err(format!("记录 {} 缺少有效的启动凭证", self.name));
+        }
+        let sid_ok = |s: &str| {
+            s.starts_with("S-1-")
+                && s[4..]
+                    .split('-')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         };
-        for line in s.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        if self.is_password() {
+            if self.admin_account.is_empty()
+                || self.helper_task.is_empty()
+                || !self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+            {
+                return Err(format!("记录 {} 的存储密码模式配置不完整", self.name));
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let v = v.trim().to_string();
-            match k.trim() {
-                "id" if !v.is_empty() => c.id = v,
-                "name" if !v.is_empty() => c.name = v,
-                "admin_account" if !v.is_empty() => c.admin_account = v,
-                "helper_task" if !v.is_empty() => c.helper_task = v,
-                "game_task" if !v.is_empty() => c.game_task = v,
-                "mode" if !v.is_empty() => c.mode = v,
-                "allowed_sids" => {
-                    c.allowed_sids = v
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                }
-                _ => {}
+            if self.allowed_sids.is_empty()
+                || self.allowed_sids.len() != self.allowed_users.len()
+                || !self.allowed_sids.iter().all(|s| sid_ok(s))
+            {
+                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
+            }
+        } else if self.is_standard() {
+            if !self.admin_account.is_empty()
+                || !self.helper_task.is_empty()
+                || !self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+            {
+                return Err(format!("记录 {} 的标准用户模式配置不完整", self.name));
+            }
+            if self.allowed_sids.is_empty()
+                || self.allowed_sids.len() != self.allowed_users.len()
+                || !self.allowed_sids.iter().all(|s| sid_ok(s))
+            {
+                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
+            }
+        } else {
+            if self.admin_account.is_empty()
+                || !self.helper_task.is_empty()
+                || self.game_task.is_empty()
+                || self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+            {
+                return Err(format!("记录 {} 的免打扰模式配置不完整", self.name));
+            }
+            if self.allowed_sids.is_empty()
+                || self.allowed_sids.len() != self.allowed_users.len()
+                || !self.allowed_sids.iter().all(|s| sid_ok(s))
+            {
+                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
             }
         }
-        c
+        Ok(())
     }
+}
 
-    pub fn to_ini(&self) -> String {
-        let mut out = format!(
-            "id={}\nname={}\nmode={}\nadmin_account={}\nhelper_task={}\ngame_task={}\n",
-            self.id, self.name, self.mode, self.admin_account, self.helper_task, self.game_task
-        );
-        if !self.allowed_sids.is_empty() {
-            out.push_str(&format!("allowed_sids={}\n", self.allowed_sids.join(",")));
-        }
-        out
-    }
-
-    pub fn load(path: &Path) -> Result<RecordConfig, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
-        let c = RecordConfig::parse(&text);
-        if !c.mode.eq_ignore_ascii_case(MODE_PASSWORD)
-            && !c.mode.eq_ignore_ascii_case(MODE_INTERACTIVE)
-            && !c.mode.eq_ignore_ascii_case(MODE_STANDARD)
-        {
+impl StoreFile {
+    pub fn parse(text: &str) -> Result<StoreFile, String> {
+        let json = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let store: StoreFile =
+            serde_json::from_str(json).map_err(|e| format!("记录清单解析失败: {}", e))?;
+        if store.version != STORE_FORMAT {
             return Err(format!(
-                "'{}' has unknown mode '{}' (expected '{}', '{}' or '{}')",
-                path.display(),
-                c.mode,
-                MODE_PASSWORD,
-                MODE_INTERACTIVE,
-                MODE_STANDARD
+                "记录清单版本不受支持（{}，需要 {}）",
+                store.version, STORE_FORMAT
             ));
         }
-        let interactive = c.is_interactive();
-        let standard = c.is_standard();
-        let mut missing = Vec::new();
-        if c.id.is_empty() {
-            missing.push("id");
+        Ok(store)
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&RecordEntry> {
+        if name_error(name).is_some() {
+            return None;
         }
-        if c.name.is_empty() {
-            missing.push("name");
-        }
-        if !standard && c.admin_account.is_empty() {
-            missing.push("admin_account");
-        }
-        if !interactive && !standard && c.helper_task.is_empty() {
-            missing.push("helper_task");
-        }
-        if c.game_task.is_empty() {
-            missing.push("game_task");
-        }
-        if standard && c.allowed_sids.is_empty() {
-            missing.push("allowed_sids");
-        }
-        if !missing.is_empty() {
-            return Err(format!(
-                "'{}' is incomplete (missing: {}) — create the record with ElevatorManager.exe",
-                path.display(),
-                missing.join(", ")
-            ));
-        }
-        Ok(c)
+        let key = name.to_lowercase();
+        self.records.iter().find(|r| r.name.to_lowercase() == key)
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&RecordEntry> {
+        self.records.iter().find(|r| r.id.eq_ignore_ascii_case(id))
     }
 }
 
@@ -218,55 +232,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ini_roundtrip_and_mode_default() {
-        let c = RecordConfig::parse("id=r1\nname=n\nadmin_account=u\nhelper_task=h\ngame_task=g\n");
-        assert_eq!(c.mode, MODE_PASSWORD);
-        assert!(!c.is_interactive());
-        let c2 = RecordConfig::parse(&c.to_ini());
-        assert_eq!(c2.mode, MODE_PASSWORD);
-        assert_eq!(c2.helper_task, "h");
-
-        let i =
-            RecordConfig::parse("id=r2\nname=n\nmode=interactive\nadmin_account=u\ngame_task=g\n");
-        assert!(i.is_interactive());
-        assert!(i.helper_task.is_empty());
-        let i2 = RecordConfig::parse(&i.to_ini());
-        assert!(i2.is_interactive());
-        assert_eq!(i2.game_task, "g");
-    }
-
-    #[test]
-    fn standard_mode_ini_roundtrip() {
-        let text = "id=r3\nname=n\nmode=standard\ngame_task=g\nallowed_sids=S-1-5-21-1-1001,S-1-5-21-1-1002\n";
-        let c = RecordConfig::parse(text);
-        assert!(c.is_standard());
-        assert!(!c.is_interactive());
-        assert!(c.admin_account.is_empty());
-        assert!(c.helper_task.is_empty());
-        assert_eq!(c.allowed_sids.len(), 2);
-        let back = RecordConfig::parse(&c.to_ini());
-        assert!(back.is_standard());
-        assert_eq!(back.allowed_sids, c.allowed_sids);
-        // load() accepts a complete standard config and rejects one without allowed_sids
-        let dir = std::env::temp_dir().join(format!("sl-rec-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = config_path(&dir, "r3");
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, c.to_ini()).unwrap();
-        assert!(RecordConfig::load(&p).is_ok());
-        std::fs::write(&p, "id=r3\nname=n\nmode=standard\ngame_task=g\n").unwrap();
-        assert!(RecordConfig::load(&p).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn record_ids_are_strict() {
+    fn names_and_ids_are_strict() {
+        assert!(name_error("原神").is_none());
+        assert!(name_error("a b").is_none());
+        for bad in ["", " a", "a.", "a/b", "a|b", "NUL", "CON.txt"] {
+            assert!(name_error(bad).is_some(), "{bad}");
+        }
         assert!(record_id_error("r1a2b3c4").is_none());
-        assert!(record_id_error("r1").is_none());
-        for bad in ["", "r", "x1234", "r123g", "r../x", "r12/34", "R1234"] {
+        for bad in ["", "r", "x1234", "r123g", "R1234", "r../x"] {
             assert!(record_id_error(bad).is_some(), "{bad}");
         }
-        let p = config_path(Path::new(r"C://app//runtime"), "r1a2b3c4");
-        assert_eq!(p, Path::new(r"C://app//runtime//records//r1a2b3c4.ini"));
+        assert!(valid_launch_key(&"ab".repeat(32)));
+        assert!(!valid_launch_key("xyz"));
+        assert_eq!(
+            key_path(Path::new(r"C:/app/runtime"), "原神"),
+            Path::new(r"C:/app/runtime/keys/原神.key")
+        );
+    }
+
+    #[test]
+    fn store_parse_roundtrip_and_modes() {
+        let text = r#"{
+          "version": 3,
+          "records": [
+            {"id":"r100","name":"测试 A","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
+             "allowed_users":["u1"],"allowed_sids":["S-1-5-21-1-1002"],
+             "helper_task":"Elevate-r100-Helper","game_task":"Elevate-Game","mode":"password",
+             "launch_key":"0123456789abcdef0123456789abcdef"},
+            {"id":"r101","name":"标准","allowed_users":["u2"],"allowed_sids":["S-1-5-21-1-1003"],
+             "game_task":"Elevate-Game","mode":"standard",
+             "launch_key":"fedcba9876543210fedcba9876543210"},
+            {"id":"r102","name":"免打扰","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
+             "allowed_users":["adm"],"allowed_sids":["S-1-5-21-1-1001"],
+             "game_task":"Elevate-r102-Game","mode":"interactive",
+             "launch_key":"00112233445566778899aabbccddeeff"}
+          ]
+        }"#;
+        let store = StoreFile::parse(text).unwrap();
+        assert_eq!(store.records.len(), 3);
+        assert_eq!(store.by_name("测试 A").unwrap().id, "r100");
+        assert_eq!(store.by_name("标准").unwrap().id, "r101");
+        assert!(store.by_name("..").is_none());
+        assert_eq!(store.by_id("R102").unwrap().name, "免打扰");
+        for r in &store.records {
+            r.validate().unwrap();
+        }
+        assert!(StoreFile::parse(r#"{"version":2,"records":[]}"#).is_err());
+        assert!(StoreFile::parse("{").is_err());
+        // missing / invalid key, wrong task config, mode mismatch
+        let mut bad = store.records[0].clone();
+        bad.launch_key.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = store.records[1].clone();
+        bad.helper_task = "x".into();
+        assert!(bad.validate().is_err());
+        let mut bad = store.records[2].clone();
+        bad.mode = "standard".into();
+        assert!(bad.validate().is_err());
     }
 }

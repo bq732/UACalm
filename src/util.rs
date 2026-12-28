@@ -653,40 +653,6 @@ fn plain_entry(path: &Path, directory: bool) -> Result<(), String> {
     }
 }
 
-fn load_bound_record(
-    runtime: &Path,
-    id: &str,
-) -> Result<(PathBuf, crate::record::RecordConfig), String> {
-    use crate::record::{config_path, name_error, record_id_error, RecordConfig, RECORD_CONFIG_DIR};
-    if let Some(reason) = record_id_error(id) {
-        return Err(format!("invalid record id '{}': {}", id, reason));
-    }
-    if !runtime
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
-    {
-        return Err("Invalid runtime directory".into());
-    }
-    let install = runtime.parent().ok_or("Missing installation directory")?;
-    let configs = runtime.join(RECORD_CONFIG_DIR);
-    let records = install.join("records");
-    for dir in [install, runtime, &configs, &records] {
-        plain_entry(dir, true)?
-    }
-    let ini = config_path(runtime, id);
-    plain_entry(&ini, false)?;
-    let config = RecordConfig::load(&ini)?;
-    if !config.id.eq_ignore_ascii_case(id) {
-        return Err("Record id does not match configuration file name".into());
-    }
-    if let Some(reason) = name_error(&config.name) {
-        return Err(reason.into());
-    }
-    let dir = records.join(&config.name);
-    plain_entry(&dir, true)?;
-    Ok((dir, config))
-}
-
 /// Directory holding the running runtime executable (canonicalized).
 fn runtime_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
@@ -697,12 +663,129 @@ fn runtime_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Missing runtime directory".into())
 }
 
-/// Hard location gate for the shared runtime: the exe's directory must be `<install>\runtime`
-/// with admin-only-writable `<install>`, `runtime`, `runtime\records` (no reparse points), and
-/// `runtime\records\<id>.ini` must be admin-only writable, complete and bound to `id`.
-/// Returns the record's target directory (`<install>\records\<name>`) and its configuration.
-pub fn load_record_config(id: &str) -> Result<(PathBuf, crate::record::RecordConfig), String> {
-    load_bound_record(&runtime_dir()?, id)
+/// Verify the shared runtime layout (no store access): the exe's directory must be named
+/// `runtime`, and `<install>`, `runtime`, `<install>\records`, `runtime\keys` must all be
+/// admin-only writable, real directories (no reparse points). Returns `<install>`.
+fn runtime_layout(runtime: &Path) -> Result<PathBuf, String> {
+    use crate::record::KEY_DIR;
+    if !runtime
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
+    {
+        return Err("Invalid runtime directory".into());
+    }
+    let install = runtime.parent().ok_or("Missing installation directory")?;
+    let records = install.join("records");
+    let keys = runtime.join(KEY_DIR);
+    for dir in [install, runtime, &records, &keys] {
+        plain_entry(dir, true)?;
+    }
+    Ok(install.to_path_buf())
+}
+
+/// Parse and validate the record store from `<install>\records.json`. The file must be
+/// private (admin-only read AND write, no untrusted ACEs) — it holds the launch keys.
+pub fn load_store() -> Result<(PathBuf, crate::record::StoreFile), String> {
+    use crate::record::{StoreFile, STORE_FILE};
+    let runtime = runtime_dir()?;
+    let install = runtime_layout(&runtime)?;
+    let store_path = install.join(STORE_FILE);
+    plain_entry(&store_path, false)
+        .map_err(|_| format!("records.json 必须仅管理员/SYSTEM 可读写: {}", store_path.display()))?;
+    verify_private_file(&store_path)?;
+    let text = std::fs::read_to_string(&store_path)
+        .map_err(|e| format!("cannot read '{}': {e}", store_path.display()))?;
+    let store = StoreFile::parse(&text)?;
+    Ok((install, store))
+}
+
+fn check_entry(rec: &crate::record::RecordEntry) -> Result<(), String> {
+    rec.validate()
+}
+
+/// Look up a record by its unique name (used by SessionLauncher; record name comes from the
+/// authenticated payload). Validates the record and returns `<install>` and the record.
+pub fn find_record_by_name(name: &str) -> Result<(PathBuf, crate::record::RecordEntry), String> {
+    let (install, store) = load_store()?;
+    let rec = store
+        .by_name(name)
+        .ok_or_else(|| format!("记录 '{}' 不存在", name))?
+        .clone();
+    check_entry(&rec)?;
+    Ok((install, rec))
+}
+
+/// Look up a record by its id (used by LauncherHelper, started with `/record <id>`).
+pub fn find_record_by_id(id: &str) -> Result<(PathBuf, crate::record::RecordEntry), String> {
+    let (install, store) = load_store()?;
+    let rec = store
+        .by_id(id)
+        .ok_or_else(|| format!("记录 ID '{}' 不存在", id))?
+        .clone();
+    check_entry(&rec)?;
+    Ok((install, rec))
+}
+
+/// Target directory of a record (`<install>\records\<name>`), verified real + admin-only.
+pub fn record_target_dir(install: &Path, name: &str) -> Result<PathBuf, String> {
+    if let Some(reason) = crate::record::name_error(name) {
+        return Err(reason.into());
+    }
+    let dir = install.join("records").join(name);
+    plain_entry(&dir, true)?;
+    Ok(dir)
+}
+
+/// Verify the shared layout without reading the private store (used by SessionTrigger to list
+/// targets for a record). Returns `<install>`.
+pub fn runtime_install_root() -> Result<PathBuf, String> {
+    runtime_layout(&runtime_dir()?)
+}
+
+/// Contents of a record's capability key file (`runtime\keys\<name>.key`):
+///   `key=<hex>` + `task=<task name>`
+#[derive(Clone, Debug)]
+pub struct KeyFile {
+    pub key: String,
+    pub task: String,
+}
+
+pub fn parse_key_file(text: &str) -> Result<KeyFile, String> {
+    let mut key = String::new();
+    let mut task = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("key=") {
+            key = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("task=") {
+            task = v.trim().to_string();
+        }
+    }
+    if !crate::record::valid_launch_key(&key) {
+        return Err("启动凭证文件内容无效".into());
+    }
+    if task.is_empty()
+        || task.len() > 200
+        || task.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+    {
+        return Err("启动凭证文件中的任务名无效".into());
+    }
+    Ok(KeyFile { key, task })
+}
+
+/// Read a record's capability key file after verifying the shared layout and the file's
+/// admin-only-writable ACL. Used by SessionTrigger (runs as the triggering user).
+pub fn read_key_file(name: &str) -> Result<(PathBuf, KeyFile), String> {
+    if let Some(reason) = crate::record::name_error(name) {
+        return Err(reason.into());
+    }
+    let runtime = runtime_dir()?;
+    let install = runtime_layout(&runtime)?;
+    let path = crate::record::key_path(&runtime, name);
+    plain_entry(&path, false)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read key file '{}': {e}", path.display()))?;
+    Ok((install, parse_key_file(&text)?))
 }
 
 /// Strip the `\\?\` verbatim prefix added by canonicalize() for display / CreateProcess.
@@ -769,7 +852,7 @@ pub fn resolve_target_in(tdir: &Path, rel: &str) -> Result<(PathBuf, String), St
             e
         )
     })?;
-    let candidate = base.join(rel);
+    let candidate = base.join(&rel);
     let canon = std::fs::canonicalize(&candidate)
         .map_err(|e| format!("'{}' not found under record folder: {}", rel, e))?;
     if !is_inside(&base, &canon) {
@@ -1398,72 +1481,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "uses a dedicated admin-owned Windows Sandbox fixture"]
-    fn shared_runtime_record_binding() {
-        use std::fs;
-        let root = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        assert!(root.starts_with(r"C://Program Files"));
-        assert!(root
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("LoginQa"));
-        let fixture = root.join("binding-test");
-        fs::create_dir(&fixture).unwrap();
-        let runtime = fixture.join("runtime");
-        fs::create_dir_all(runtime.join("records")).unwrap();
-        let named = fixture.join("records").join("示例 A");
-        fs::create_dir_all(&named).unwrap();
-        let write_file = |file: &str, id: &str, name: &str| {
-            fs::write(
-                runtime.join("records").join(file),
-                format!("id={id}\nname={name}\nmode=interactive\nadmin_account=sample\ngame_task=sample\n"),
-            )
-            .unwrap();
-        };
-        write_file("r100.ini", "r100", "示例 A");
-        assert_eq!(load_bound_record(&runtime, "r100").unwrap().0, named);
-        assert!(list_targets_in(&named).is_empty());
-        let nested = Path::new(r"1\2\3\4\5");
-        fs::create_dir_all(named.join(nested)).unwrap();
-        fs::write(named.join("a.exe"), b"fixture").unwrap();
-        fs::write(named.join(nested).join("b.lnk"), b"fixture").unwrap();
-        let moved = fixture.join("records").join("新名称");
-        fs::rename(&named, &moved).unwrap();
-        assert!(load_bound_record(&runtime, "r100").is_err());
-        // id mismatch between file name and id= field / invalid ids / invalid names
-        write_file("r100.ini", "r101", "新名称");
-        assert!(load_bound_record(&runtime, "r100").is_err());
-        for bad in ["", "r", "x100", "../r100", "r10/0"] {
-            assert!(load_bound_record(&runtime, bad).is_err(), "{bad}");
-        }
-        for name in ["..", r"..\runtime", "NUL.dll"] {
-            write_file("r100.ini", "r100", name);
-            assert!(load_bound_record(&runtime, "r100").is_err());
-        }
-        write_file("r101.ini", "r101", "新名称");
-        let dir = load_bound_record(&runtime, "r101").unwrap().0;
-        assert_eq!(dir, moved);
-        assert_eq!(list_targets_in(&dir), [r"1\2\3\4\5\b.lnk", "a.exe"]);
-        fs::remove_file(moved.join("a.exe")).unwrap();
-        fs::remove_file(moved.join(nested).join("b.lnk")).unwrap();
-        fs::remove_file(runtime.join("records").join("r100.ini")).unwrap();
-        fs::remove_file(runtime.join("records").join("r101.ini")).unwrap();
-        for sub in nested.ancestors() {
-            fs::remove_dir(moved.join(sub)).unwrap();
-        }
-        fs::remove_dir(moved.parent().unwrap()).unwrap();
-        fs::remove_dir(runtime.join("records")).unwrap();
-        fs::remove_dir(&runtime).unwrap();
-        fs::remove_dir(fixture).unwrap();
-    }
-
-    #[test]
     fn lexical_rules() {
         assert!(check_rel_lexical(r"原神.lnk").is_ok());
         assert!(check_rel_lexical(r"工具\notepad.exe").is_ok());
@@ -1606,9 +1623,20 @@ fn sid_ptr_account_name(psid: PSID) -> String {
     }
 }
 
-/// Check one file/directory object: trusted owner, present DACL, and no allow-ACE that
-/// grants write-like rights to an untrusted principal (Everyone / Users / AU / specific users...).
+const DANGEROUS_READ_MASK: u32 = 0x0000_0001  // FILE_READ_DATA
+    | 0x0000_0008                              // FILE_READ_EA
+    | 0x1000_0000                              // GENERIC_ALL
+    | 0x8000_0000; // GENERIC_READ
+
 fn check_object_admin_only(path: &Path, what: &str) -> Result<(), String> {
+    check_object_access(path, what, None)
+}
+
+fn check_object_access(
+    path: &Path,
+    what: &str,
+    allowed_read_sids: Option<&[String]>,
+) -> Result<(), String> {
     let shown = display_path(path);
     unsafe {
         let w = to_wide(&shown);
@@ -1699,12 +1727,10 @@ fn check_object_admin_only(path: &Path, what: &str) -> Result<(), String> {
                 }
                 // ACCESS_ALLOWED_ACE { ACE_HEADER(4) Mask(4) SidStart }
                 let mask = *((pace as *const u8).add(4) as *const u32);
-                if mask & DANGEROUS_WRITE_MASK == 0 {
-                    continue;
-                }
                 let sid_ptr = (pace as *const u8).add(8) as PSID;
                 let sid = sid_to_string(sid_ptr as *const c_void).unwrap_or_default();
-                if !sid_trusted(&sid) {
+                let trusted = sid_trusted(&sid);
+                if mask & DANGEROUS_WRITE_MASK != 0 && !trusted {
                     return Err(format!(
                         "{} '{}' grants write-like rights (0x{:08X}) to untrusted principal {} ({})",
                         what,
@@ -1713,6 +1739,21 @@ fn check_object_admin_only(path: &Path, what: &str) -> Result<(), String> {
                         sid_ptr_account_name(sid_ptr),
                         sid
                     ));
+                }
+                if let Some(allowed) = allowed_read_sids {
+                    if mask & DANGEROUS_READ_MASK != 0
+                        && !trusted
+                        && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&sid))
+                    {
+                        return Err(format!(
+                            "{} '{}' grants read access (0x{:08X}) to untrusted principal {} ({})",
+                            what,
+                            shown,
+                            mask,
+                            sid_ptr_account_name(sid_ptr),
+                            sid
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -1735,6 +1776,27 @@ pub fn verify_admin_only_file(file: &Path) -> Result<(), String> {
 /// `dir` must be writable only by trusted principals.
 pub fn verify_admin_only_dir(dir: &Path) -> Result<(), String> {
     check_object_admin_only(dir, "directory")
+}
+
+/// `file` must be readable AND writable only by trusted principals (records.json with keys).
+pub fn verify_private_file(file: &Path) -> Result<(), String> {
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("'{}' has no parent directory", display_path(file)))?;
+    check_object_access(file, "file", Some(&[]))?;
+    check_object_admin_only(parent, "directory")?;
+    Ok(())
+}
+
+/// A capability key file: admin-only writable; readable only by trusted principals plus
+/// `allowed_sids` (the record's allowed users).
+pub fn verify_key_file(file: &Path, allowed_sids: &[String]) -> Result<(), String> {
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("'{}' has no parent directory", display_path(file)))?;
+    check_object_access(file, "key file", Some(allowed_sids))?;
+    check_object_admin_only(parent, "directory")?;
+    Ok(())
 }
 
 /// Final check immediately before `CreateProcessAsUser`: the validated paths must still

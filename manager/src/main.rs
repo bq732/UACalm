@@ -802,15 +802,15 @@ impl App {
                         if rec.interactive() {
                             ui.label(format!("  • 免打扰计划任务 ({})", rec.game_task));
                         } else if rec.standard() {
-                            ui.label(format!("  • 标准用户提权计划任务 ({})", rec.game_task));
+                            ui.label("  • 标准用户提权模式不单独建任务；全局启动任务仅在无其它相关记录时移除");
                         } else {
                             ui.label(format!(
-                                "  • 两个计划任务 ({} / {})",
-                                rec.helper_task, rec.game_task
+                                "  • 凭据任务 ({})；全局启动任务仅在无其它相关记录时移除",
+                                rec.helper_task
                             ));
                             ui.label("  • 桌面 winsta0/default 上该账户的 ACE（若无其它记录引用）");
                         }
-                        ui.label("  • 记录目录中的全部文件，以及共用运行目录中本记录的配置（records\\<id>.ini）");
+                        ui.label("  • 记录目录中的全部文件，以及启动凭证文件（runtime\\keys\\<记录名>.key）");
                         ui.separator();
                         if rec.standard() {
                             ui.label("不涉及任何账户：删除记录不会改动账户或其登录设置。");
@@ -1253,7 +1253,7 @@ impl App {
                 title(ui,"文件与计划任务","更新运行时和配置，恢复任务权限，按需重建任务。不会更改密码。");
                 detail(ui,"记录目录",rec.record_dir().display().to_string());
                 detail(ui,"共用运行目录",store::runtime_root().display().to_string());
-                detail(ui,"运行配置",rec.config_path().display().to_string());
+                detail(ui,"启动凭证",rec.key_path().display().to_string());
                 ui.separator();
                 detail(ui,"启动任务",&rec.game_task);
                 if !rec.interactive() && !rec.standard(){ui.separator();detail(ui,"凭据任务",&rec.helper_task);}

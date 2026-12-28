@@ -69,12 +69,45 @@ fn set_new_account_policy(rec: &Record, initial: LoginPolicy) -> Result<(), Stri
     Ok(())
 }
 
-fn task_names_for(rec: &Record) -> Vec<&str> {
-    let mut names = vec![rec.game_task.as_str()];
-    if !rec.interactive() && !rec.standard() {
-        names.push(rec.helper_task.as_str())
+/// Tasks that belong exclusively to this record (the global SYSTEM task and its ACL are
+/// managed separately).
+fn record_owned_tasks(rec: &Record) -> Vec<&str> {
+    if rec.interactive() {
+        vec![rec.game_task.as_str()]
+    } else if rec.standard() {
+        Vec::new()
+    } else {
+        vec![rec.helper_task.as_str()]
     }
-    names
+}
+
+fn key_path_for_name(name: &str) -> PathBuf {
+    store::key_path(name)
+}
+
+fn move_key_file(from_name: &str, to_name: &str) -> Result<(), String> {
+    let src = key_path_for_name(from_name);
+    let dst = key_path_for_name(to_name);
+    store::guard_path(&src)?;
+    store::guard_path(&dst)?;
+    if src.try_exists().map_err(|e| e.to_string())? {
+        std::fs::rename(&src, &dst).map_err(|e| {
+            format!(
+                "无法重命名启动凭证「{}」→「{}」：{}",
+                src.display(),
+                dst.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn global_task_used_except(store: &Store, except_id: &str) -> bool {
+    store
+        .records
+        .iter()
+        .any(|r| r.id != except_id && !r.interactive())
 }
 fn remove_tasks(
     names: &[&str],
@@ -154,12 +187,18 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         return Err("请填写可提权用户（使用本记录的标准用户账户）".into());
     }
     let id = store::new_record_id(store);
-    let (helper_task_name, game_task) = store::task_names(&id);
+    let (helper_task_name, local_game_task) = store::task_names(&id);
+    let game_task = if interactive {
+        local_game_task
+    } else {
+        session_launcher::record::GLOBAL_GAME_TASK.to_string()
+    };
     let helper_task = if interactive || standard {
         String::new()
     } else {
         helper_task_name.clone()
     };
+    let launch_key = new_launch_key();
     let mut record = Record {
         admin_sid: String::new(),
         allowed_sids: Vec::new(),
@@ -185,6 +224,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
             "password".to_string()
         },
         created_at: store::now_string(),
+        launch_key,
     };
 
     {
@@ -234,7 +274,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         }
     }
     }
-    for task in task_names_for(&record) {
+    for task in record_owned_tasks(&record) {
         if tscom::task_exists(task)? {
             return Err(format!("已存在同名任务 {}", task));
         }
@@ -245,10 +285,11 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         Vec::new()
     };
     store.put(record.clone())?;
-    let mut registered = Vec::new();
+    let mut registered: Vec<String> = Vec::new();
     let mut created = false;
     let mut deployed = false;
-    let mut ini_written = false;
+    let mut key_written = false;
+    let mut global_touched = false;
     let mut undo = login_policy::Undo::default();
     let result = (|| -> Result<Record, String> {
         let password = if is_new {
@@ -269,23 +310,25 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         std::fs::create_dir(record.record_dir()).map_err(|e| e.to_string())?;
         deployed = true;
         tighten_dir(&record.record_dir())?;
-        ini_written = true;
+        key_written = true;
         deploy_record_files(&record)?;
         if interactive {
             register_interactive_task(&record)?;
+            registered.push(record.game_task.clone());
         } else {
             if !standard {
                 register_helper_task(
                     &record,
                     require_password(password.as_ref().map(|p| p.as_str()))?,
                 )?;
-                registered.push(helper_task.as_str());
+                registered.push(record.helper_task.clone());
                 lock_task_acl(&record.helper_task, &[])?;
             }
-            register_game_task(&record)?;
+            global_touched = true;
+            register_global_game_task()?;
+            lock_global_game_task_acl()?;
         }
-        registered.insert(0, game_task.as_str());
-        apply_game_task_acl(&record, &record.allowed_sids)?;
+        apply_game_task_acl(&record)?;
         if !is_new && !interactive && !standard {
             if let Some(edit) = req.policy.as_ref() {
                 undo.apply(&record, edit)?;
@@ -298,16 +341,16 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         Err(e) => {
             let policy_result = undo.rollback(&record);
             let cleanup = (|| -> Result<(), String> {
-                remove_tasks(&registered, tscom::task_exists, tscom::delete_task)?;
+                let names: Vec<&str> = registered.iter().map(String::as_str).collect();
+                remove_tasks(&names, tscom::task_exists, tscom::delete_task)?;
+                if global_touched && !global_task_used_except(store, &record.id) {
+                    remove_global_game_task_if_unused(store, &record.id)?;
+                }
                 if deployed {
                     accounts::remove_dir_tree_no_follow(&record.record_dir())?;
                 }
-                if ini_written {
-                    let cfg = record.config_path();
-                    store::guard_path(&cfg)?;
-                    if cfg.try_exists().map_err(|e| e.to_string())? {
-                        std::fs::remove_file(&cfg).map_err(|e| e.to_string())?;
-                    }
+                if key_written {
+                    remove_key_file(&record)?;
                 }
                 if created {
                     identity::admin(&record)?;
@@ -398,26 +441,25 @@ pub fn update_record(
         if kept.next().is_some() || removed.is_empty() {
             return Err("恢复期间不可新增、替换或重新排序授权用户".into());
         }
+        let _ = removed;
         store.check_unchanged()?;
-        // Revoke first. If saving fails, keep the original pending record for
-        // an idempotent retry. Never restore a revoked SID on a write error.
-        if tscom::task_exists(&old.game_task)? {
-            revoke_task_grants(&old.game_task, &removed)?;
+        // Rotate the launch key so revoked users' old keys no longer work; write the key
+        // file (with the reduced user ACL) first, then save the record. On a save failure
+        // restore the old key file so the record stays consistent.
+        let mut next = rec;
+        next.launch_key = new_launch_key();
+        write_key_file(&next, &next.launch_key, &next.allowed_sids)?;
+        if let Err(e) = store.put(next) {
+            let _ = write_key_file(&old, &old.launch_key, &old.allowed_sids);
+            return Err(format!("撤销后清单保存失败，请核对清单后重试撤销。{e}"));
         }
-        store
-            .put(rec)
-            .map_err(|e| format!("撤销后清单保存失败，请核对清单后重试撤销。{e}"))?;
         return Ok(vec![format!(
             "已撤销 {} 项失效授权，请继续原维护操作",
             removed.len()
         )]);
     }
-    let acl = old.allowed_sids.len() != rec.allowed_sids.len()
-        || old
-            .allowed_sids
-            .iter()
-            .any(|sid| !rec.allowed_sids.contains(sid));
-    if !acl && !policy && rec.name == old.name && rec.allowed_users == old.allowed_users {
+    let key_rotate = old.allowed_sids != rec.allowed_sids || old.allowed_users != rec.allowed_users;
+    if !key_rotate && !policy && rec.name == old.name && rec.allowed_users == old.allowed_users {
         return Ok(vec!["无变化，未写入".into()]);
     }
     if let Some(edit) = &edit {
@@ -433,13 +475,16 @@ pub fn update_record(
     // Never compensate for a later step that was not attempted.
     let mut attempted = Attempted::default();
     let changes = (|| -> Result<(), String> {
-        if acl {
-            attempted.acl = true;
-            apply_game_task_acl(&rec, &rec.allowed_sids)?;
-            if rec.standard() {
-                attempted.ini = true;
-                write_ini(&rec)?;
-            }
+        if key_rotate {
+            // Rotate the launch key and rewrite the key file's ACL for the new user list.
+            // The key file is written under the OLD name here; a simultaneous rename moves it.
+            rec.launch_key = new_launch_key();
+            let mut at_old_name = old.clone();
+            at_old_name.launch_key = rec.launch_key.clone();
+            at_old_name.allowed_sids = rec.allowed_sids.clone();
+            at_old_name.allowed_users = rec.allowed_users.clone();
+            attempted.key = true;
+            write_key_file(&at_old_name, &rec.launch_key, &rec.allowed_sids)?;
         }
         if let Some(edit) = &edit {
             let mut checkpoint = pending.clone();
@@ -450,7 +495,7 @@ pub fn update_record(
         if rec.name != old.name {
             move_directory(&old, &rec)?;
             attempted.moved = Some(rec.clone());
-            write_ini(&rec)?;
+            move_key_file(&old.name, &rec.name)?;
         }
         store.put(rec.clone())
     })();
@@ -469,30 +514,27 @@ pub fn update_record(
 }
 #[derive(Default)]
 struct Attempted {
-    acl: bool,
-    ini: bool,
+    key: bool,
     policy: login_policy::Undo,
     moved: Option<Record>,
 }
-fn restore_update(old: &Record, Attempted { acl, ini, policy, moved }: Attempted) -> Result<(), String> {
+fn restore_update(old: &Record, Attempted { key, policy, moved }: Attempted) -> Result<(), String> {
     let mut errs = vec![];
-    if acl {
-        if let Err(e) = apply_game_task_acl(old, &old.allowed_sids) {
-            errs.push(e)
+    if let Some(current) = &moved {
+        if let Err(e) = move_directory(current, old) {
+            errs.push(e);
+        }
+        if let Err(e) = move_key_file(&current.name, &old.name) {
+            errs.push(e);
         }
     }
-    if ini {
-        if let Err(e) = write_ini(old) {
+    if key {
+        if let Err(e) = write_key_file(old, &old.launch_key, &old.allowed_sids) {
             errs.push(e);
         }
     }
     if let Err(e) = policy.rollback(old) {
         errs.push(e);
-    }
-    if let Some(current) = moved {
-        if let Err(e) = move_directory(&current, old).and_then(|_| write_ini(old)) {
-            errs.push(e)
-        }
     }
     if errs.is_empty() {
         Ok(())
@@ -502,11 +544,13 @@ fn restore_update(old: &Record, Attempted { acl, ini, policy, moved }: Attempted
 }
 // Never merge two folders or take ownership of a pre-existing destination.
 fn verify_directory_owner(r: &Record) -> Result<(), String> {
-    let p = r.config_path();
-    store::guard_path(&p)?;
-    util::verify_admin_only_file(&p)?;
-    let cfg = session_launcher::record::RecordConfig::load(&p)?;
-    if cfg.id != r.id || (cfg.name != r.name && cfg.name != r.rename_to) {
+    let s = Store::load()?;
+    let on_disk = s
+        .records
+        .iter()
+        .find(|x| x.id == r.id)
+        .ok_or_else(|| "清单中没有该记录，已停止操作".to_string())?;
+    if on_disk.name != r.name && on_disk.name != r.rename_to {
         return Err("目录所属记录不符，已停止操作".into());
     }
     Ok(())
@@ -545,24 +589,17 @@ fn recover_rename(store: &mut Store, r: &mut Record) -> Result<(), String> {
     if dest.record_dir().try_exists().map_err(|e| e.to_string())? {
         verify_directory_owner(r)?;
         move_directory(&dest, r)?;
+        move_key_file(&dest.name, &r.name)?;
     } else {
         verify_directory_owner(r)?;
+        let old_key = key_path_for_name(&r.name);
+        let new_key = key_path_for_name(&dest.name);
+        if !old_key.exists() && new_key.exists() {
+            move_key_file(&dest.name, &r.name)?;
+        }
     }
-    write_ini(r)?;
     r.rename_to.clear();
     store.put(r.clone())
-}
-pub(super) fn write_ini(r: &Record) -> Result<(), String> {
-    let dir = store::records_config_dir();
-    store::guard_path(&dir)?;
-    if !dir.try_exists().map_err(|e| e.to_string())? {
-        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
-        tighten_dir(&dir)?;
-    }
-    util::verify_admin_only_dir(&dir)?;
-    let p = r.config_path();
-    store::write_atomic(&p, r.config().to_ini().as_bytes())?;
-    util::verify_admin_only_file(&p)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -631,13 +668,16 @@ pub fn maintain(
         check_runtime_payload()?;
     }
     if op == Repair {
-        for name in task_names_for(&rec) {
+        for name in record_owned_tasks(&rec) {
             if !tscom::task_exists(name)? {
                 if rec.admin_created_by_tool && name == rec.helper_task {
                     return Err("凭据任务不存在，请先核实账户归属并单独确认轮换".into());
                 }
                 return Err(format!("{} 已不存在，请重新执行全面修复", name));
             }
+        }
+        if !rec.interactive() && !tscom::task_exists(session_launcher::record::GLOBAL_GAME_TASK)? {
+            return Err("全局启动任务已不存在，请重新执行全面修复".into());
         }
     }
     // A repair always observes Windows. Even interrupted older versions
@@ -688,20 +728,22 @@ pub fn maintain(
         if rec.interactive() {
             register_interactive_task(&rec)?
         } else if rec.standard() {
-            register_game_task(&rec)?;
+            register_global_game_task()?;
+            lock_global_game_task_acl()?;
         } else {
             if !rec.admin_created_by_tool {
                 register_helper_task(&rec, password)?;
                 lock_task_acl(&rec.helper_task, &[])?;
             }
-            register_game_task(&rec)?;
+            register_global_game_task()?;
+            lock_global_game_task_acl()?;
         }
     }
     if matches!(op, Repair | Rebuild) {
         if !rec.interactive() && !rec.standard() && (op != Rebuild || rec.admin_created_by_tool) {
             lock_task_acl(&rec.helper_task, &[])?;
         }
-        apply_game_task_acl(&rec, &rec.allowed_sids)?;
+        apply_game_task_acl(&rec)?;
     }
     complete(store, rec)?;
     if interrupted_policy && matches!(op, Repair | Rebuild) {
@@ -764,20 +806,19 @@ pub fn delete_record(
     rec.pending = "删除".into();
     store.put(rec.clone())?;
     remove_tasks(
-        &task_names_for(&rec),
+        &record_owned_tasks(&rec),
         tscom::task_exists,
         tscom::delete_task,
     )?;
+    if !rec.interactive() {
+        remove_global_game_task_if_unused(store, &rec.id)?;
+    }
     if !rec.interactive() && !standard && refs == 0 && !rec.admin_sid.is_empty() {
         desktop_remove_sid_ace(&rec.admin_sid)?;
     }
     accounts::remove_dir_tree_no_follow(&rec.record_dir())?;
-    let cfg_path = rec.config_path();
-    store::guard_path(&cfg_path)?;
-    if cfg_path.try_exists().map_err(|e| e.to_string())? {
-        std::fs::remove_file(&cfg_path).map_err(|e| e.to_string())?;
-    }
-    let mut msgs = vec!["已确认任务、记录目录和运行配置不存在".into()];
+    remove_key_file(&rec)?;
+    let mut msgs = vec!["已确认任务、记录目录和启动凭证不存在".into()];
     if owned {
         if present {
             identity::admin(&rec)?;

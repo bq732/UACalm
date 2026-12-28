@@ -57,6 +57,7 @@ pub fn decode_rights(s: &str) -> Option<u32> {
 pub fn norm_sid(s: &str) -> &str {
     match s {
         "IU" => "S-1-5-4",
+        "AU" => "S-1-5-11",
         other => other,
     }
 }
@@ -164,6 +165,7 @@ pub fn remove_sid_aces(sddl: &str, sids: &[String], mask: Option<u32>) -> (Strin
 
 /// Accept only a complete, simple DACL with ordinary explicit allow entries.
 /// A partial parse must never be written back during recovery.
+#[allow(dead_code)]
 pub fn without_stale_grants(sd: &str, remove: &[String]) -> Result<String, String> {
     let p = parse(sd);
     let entries: Vec<_> = p.aces.iter().collect();

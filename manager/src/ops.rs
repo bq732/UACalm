@@ -6,10 +6,12 @@ use crate::store::{self, Record, Store};
 use crate::{identity, tscom};
 
 use session_launcher::com;
+use session_launcher::record::{AUTHENTICATED_USERS_SID, GLOBAL_GAME_TASK};
 use session_launcher::util;
 use session_launcher::win;
 
 use std::ffi::c_void;
+use std::io::Write as _;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
@@ -78,11 +80,7 @@ pub fn tighten_dir(path: &Path) -> Result<(), String> {
 }
 
 fn layout_dirs() -> [PathBuf; 3] {
-    [
-        store::records_dir(),
-        store::runtime_root(),
-        store::records_config_dir(),
-    ]
+    [store::records_dir(), store::runtime_root(), store::keys_dir()]
 }
 
 /// Inspect the installation without changing permissions.
@@ -99,16 +97,14 @@ pub fn check_layout() -> Result<(), String> {
 
 pub fn check_paths(r: &Record) -> Result<(), String> {
     check_layout()?;
-    for p in [r.record_dir(), r.config_path()] {
-        store::guard_path(&p)?;
-        if p.try_exists().map_err(|e| e.to_string())? {
-            if p.is_dir() {
-                util::verify_admin_only_dir(&p)?;
-            } else {
-                util::verify_admin_only_file(&p)?;
-            }
-        }
+    let p = r.record_dir();
+    store::guard_path(&p)?;
+    if p.try_exists().map_err(|e| e.to_string())? {
+        util::verify_admin_only_dir(&p)?;
     }
+    // The key file's ACL is checked by the health checks; repair rewrites it, so do not
+    // block repair here when its ACL is wrong — only reject reparse points.
+    store::guard_path(&r.key_path())?;
     Ok(())
 }
 
@@ -146,6 +142,108 @@ pub fn check_runtime_payload() -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// private store ACL, key files
+// ---------------------------------------------------------------------------
+
+/// Tighten a file to private (SYSTEM + Administrators full control; no untrusted read/write).
+pub(crate) fn harden_private_file(path: &Path) -> Result<(), String> {
+    let p = path.to_string_lossy().into_owned();
+    run_icacls(&[p.as_str(), "/setowner", "*S-1-5-32-544"])?;
+    run_icacls(&[
+        p.as_str(),
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:F",
+        "*S-1-5-32-544:F",
+    ])?;
+    util::verify_private_file(path)
+}
+
+/// Tighten a capability key file: admin/SYSTEM full control + read-only for `allowed_sids`.
+fn harden_key_file(path: &Path, allowed_sids: &[String]) -> Result<(), String> {
+    let p = path.to_string_lossy().into_owned();
+    run_icacls(&[p.as_str(), "/setowner", "*S-1-5-32-544"])?;
+    let mut args: Vec<String> = vec![
+        p.clone(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        "*S-1-5-18:F".into(),
+        "*S-1-5-32-544:F".into(),
+    ];
+    for sid in allowed_sids {
+        args.push(format!("*{}:(R)", sid));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_icacls(&refs)?;
+    util::verify_key_file(path, allowed_sids)
+}
+
+pub(crate) fn new_launch_key() -> String {
+    let mut b = [0u8; 32];
+    crate::ffi::random_bytes(&mut b);
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// Atomically (re)write a record's capability key file (`runtime\keys\<name>.key`) with the
+/// given key/task name and ACL limited to `allowed_sids`. The temp file is ACL-hardened while
+/// still empty, then filled, verified and renamed over the destination.
+pub(crate) fn write_key_file(record: &Record, key: &str, allowed_sids: &[String]) -> Result<(), String> {
+    ensure_layout()?;
+    let keys = store::keys_dir();
+    util::verify_admin_only_dir(&keys)?;
+    if let Some(reason) = session_launcher::record::name_error(&record.name) {
+        return Err(reason.to_string());
+    }
+    if !session_launcher::record::valid_launch_key(key) {
+        return Err("启动凭证格式无效".into());
+    }
+    let mut rnd = [0u8; 6];
+    crate::ffi::random_bytes(&mut rnd);
+    let tmp = keys.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        rnd.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    ));
+    let dst = record.key_path();
+    let res = (|| -> Result<(), String> {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("create '{}': {}", tmp.display(), e))?;
+        harden_key_file(&tmp, allowed_sids)?;
+        let content = format!("key={}\ntask={}\n", key, record.game_task);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open '{}': {}", tmp.display(), e))?;
+        f.write_all(content.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("write '{}': {}", tmp.display(), e))?;
+        drop(f);
+        util::verify_key_file(&tmp, allowed_sids)?;
+        std::fs::rename(&tmp, &dst).map_err(|e| format!("rename to '{}': {}", dst.display(), e))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return res;
+    }
+    util::verify_key_file(&dst, allowed_sids)
+}
+
+/// Remove a record's key file (missing file is fine).
+pub(super) fn remove_key_file(record: &Record) -> Result<(), String> {
+    let p = record.key_path();
+    store::guard_path(&p)?;
+    if p.try_exists().map_err(|e| e.to_string())? {
+        std::fs::remove_file(&p).map_err(|e| format!("remove '{}': {}", p.display(), e))?;
+    }
+    Ok(())
+}
+
 /// Deploy (or refresh) the single shared runtime executables in `<program dir>\runtime`.
 /// Files already identical to the embedded payload are left untouched (they may be in use).
 pub(super) fn deploy_runtime() -> Result<(), String> {
@@ -161,12 +259,12 @@ pub(super) fn deploy_runtime() -> Result<(), String> {
         util::verify_admin_only_file(&dst)?;
     }
     util::verify_admin_only_dir(&runtime)?;
-    util::verify_admin_only_dir(&store::records_config_dir())?;
+    util::verify_admin_only_dir(&store::keys_dir())?;
     Ok(())
 }
 
 /// Ensure the record's target directory exists/tightened, refresh the shared runtime and write
-/// the record's shared-runtime configuration (`runtime\records\<id>.ini`).
+/// the record's capability key file (`runtime\keys\<name>.key`).
 fn deploy_record_files(record: &Record) -> Result<(), String> {
     let dir = record.record_dir();
     check_paths(record)?;
@@ -176,7 +274,7 @@ fn deploy_record_files(record: &Record) -> Result<(), String> {
     }
     deploy_runtime()?;
     util::verify_admin_only_dir(&dir)?;
-    lifecycle::write_ini(record)
+    write_key_file(record, &record.launch_key, &record.allowed_sids)
 }
 
 // ---------------------------------------------------------------------------
@@ -374,14 +472,70 @@ pub fn desktop_cleanup_residue() -> Result<String, String> {
 // scheduled tasks
 // ---------------------------------------------------------------------------
 
-fn game_task_args(id: &str) -> String {
-    format!(r#"/admin /task /record {} "$(Arg0)""#, id)
+fn game_task_args() -> &'static str {
+    r#"/admin /task "$(Arg0)""#
 }
-fn interactive_task_args(id: &str) -> String {
-    format!(r#"/self /record {} "$(Arg0)""#, id)
+fn interactive_task_args() -> &'static str {
+    r#"/self "$(Arg0)""#
 }
 fn helper_task_args(id: &str) -> String {
     format!("/record {}", id)
+}
+
+/// The single global SYSTEM task shared by every password / standard-mode record.
+pub fn register_global_game_task() -> Result<(), String> {
+    let runtime = store::runtime_root();
+    let exe = runtime.join(LAUNCHER_EXE);
+    let base = tscom::TaskSpec {
+        name: GLOBAL_GAME_TASK.to_string(),
+        exe: util::display_path(&exe),
+        args: game_task_args().to_string(),
+        workdir: util::display_path(&runtime),
+        user_id: "SYSTEM".to_string(),
+        logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
+        password: None,
+        description: "ElevatorManager global SYSTEM launcher (all password/standard records)"
+            .to_string(),
+        exec_time_limit: "PT5M".to_string(),
+        parallel: true,
+    };
+    // Try a couple of accepted names for LocalSystem.
+    let mut last_err = String::new();
+    for uid in ["SYSTEM", "NT AUTHORITY\\SYSTEM", "S-1-5-18"] {
+        let s = tscom::TaskSpec {
+            user_id: uid.to_string(),
+            ..base.clone()
+        };
+        match tscom::register_task(&s) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("注册全局启动任务 ({}): {}", GLOBAL_GAME_TASK, last_err))
+}
+
+/// Lock the global SYSTEM task: full control for SYSTEM/Administrators, run-only for
+/// Authenticated Users (the per-record launch key authenticates every request).
+pub fn lock_global_game_task_acl() -> Result<(), String> {
+    lock_task_acl(GLOBAL_GAME_TASK, &[AUTHENTICATED_USERS_SID.to_string()])
+}
+
+/// Delete the global SYSTEM task once no password/standard record references it anymore.
+pub fn remove_global_game_task_if_unused(store: &Store, except_id: &str) -> Result<(), String> {
+    let used = store
+        .records
+        .iter()
+        .any(|r| r.id != except_id && !r.interactive());
+    if used {
+        return Ok(());
+    }
+    if tscom::task_exists(GLOBAL_GAME_TASK)? {
+        tscom::delete_task(GLOBAL_GAME_TASK)?;
+        if tscom::task_exists(GLOBAL_GAME_TASK)? {
+            return Err(format!("任务 {} 仍然存在", GLOBAL_GAME_TASK));
+        }
+    }
+    Ok(())
 }
 
 pub fn register_helper_task(record: &Record, password: &str) -> Result<(), String> {
@@ -397,37 +551,9 @@ pub fn register_helper_task(record: &Record, password: &str) -> Result<(), Strin
         password: Some(password),
         description: format!("ElevatorManager token host for record {}", record.id),
         exec_time_limit: "PT1M".to_string(),
+        parallel: false,
     };
     tscom::register_task(&spec).map_err(|e| format!("注册任务 A ({}): {}", record.helper_task, e))
-}
-
-pub fn register_game_task(record: &Record) -> Result<(), String> {
-    let runtime = store::runtime_root();
-    let exe = runtime.join(LAUNCHER_EXE);
-    let base = tscom::TaskSpec {
-        name: record.game_task.clone(),
-        exe: util::display_path(&exe),
-        args: game_task_args(&record.id),
-        workdir: util::display_path(&runtime),
-        user_id: "SYSTEM".to_string(),
-        logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
-        password: None,
-        description: format!("ElevatorManager SYSTEM launcher for record {}", record.id),
-        exec_time_limit: "PT5M".to_string(),
-    };
-    // Try a couple of accepted names for LocalSystem.
-    let mut last_err = String::new();
-    for uid in ["SYSTEM", "NT AUTHORITY\\SYSTEM", "S-1-5-18"] {
-        let s = tscom::TaskSpec {
-            user_id: uid.to_string(),
-            ..base.clone()
-        };
-        match tscom::register_task(&s) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(format!("注册任务 B ({}): {}", record.game_task, last_err))
 }
 
 /// Interactive self-elevation mode: one task, principal = the existing admin account,
@@ -452,7 +578,7 @@ pub fn register_interactive_task(record: &Record) -> Result<(), String> {
         let spec = tscom::TaskSpec {
             name: record.game_task.clone(),
             exe: util::display_path(&exe),
-            args: interactive_task_args(&record.id),
+            args: interactive_task_args().to_string(),
             workdir: util::display_path(&runtime),
             user_id: uid.clone(),
             logon_type: tscom::TASK_LOGON_INTERACTIVE_TOKEN,
@@ -462,6 +588,7 @@ pub fn register_interactive_task(record: &Record) -> Result<(), String> {
                 record.id
             ),
             exec_time_limit: "PT1M".to_string(),
+            parallel: false,
         };
         match tscom::register_task(&spec) {
             Ok(()) => return Ok(()),
@@ -530,25 +657,16 @@ pub fn lock_task_acl(task_name: &str, run_sids: &[String]) -> Result<(), String>
     ))
 }
 
-/// Apply the complete authorized SID list, including an empty list.
-pub fn apply_game_task_acl(record: &Record, sids: &[String]) -> Result<(), String> {
-    lock_task_acl(&record.game_task, sids)
-}
-
-/// Only subtract stale grants from the actual DACL. Never recreate grants
-/// that might have disappeared during an interrupted update.
-fn revoke_task_grants(task: &str, sids: &[String]) -> Result<(), String> {
-    const DACL: i32 = 4;
-    let current = tscom::get_task_sd_info(task, DACL)?;
-    let amended = sddl::without_stale_grants(&current, sids)?;
-    if amended != current {
-        tscom::set_task_sd(task, &amended, tscom::TASK_DONT_ADD_PRINCIPAL_ACE)?;
-        let after = tscom::get_task_sd_info(task, DACL)?;
-        if sddl::without_stale_grants(&after, sids)? != after {
-            return Err("撤销后任务权限仍含失效授权，请检查任务权限".into());
-        }
+/// Lock the record's launch task ACL: interactive records keep their own per-record task
+/// (run-only for the allowed users = the admin account itself); password/standard records
+/// use the shared global SYSTEM task (run-only for Authenticated Users; requests are
+/// authenticated by the per-record launch key).
+pub fn apply_game_task_acl(record: &Record) -> Result<(), String> {
+    if record.interactive() {
+        lock_task_acl(&record.game_task, &record.allowed_sids)
+    } else {
+        lock_global_game_task_acl()
     }
-    Ok(())
 }
 
 #[path = "lifecycle.rs"]
@@ -707,8 +825,8 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
     let lnk_s = util::display_path(&lnk_path);
     let trigger_s = util::display_path(&trigger);
     let workdir = util::display_path(&runtime);
-    // Shared trigger: --record <id> selects this record; quote the relative target.
-    let args = format!("--record {} \"{}\"", record.id, rel_clean);
+    // Shared trigger takes the record name (quoted) followed by the relative target.
+    let args = format!("\"{}\" \"{}\"", record.name, rel_clean);
     com::create_shortcut(&com::ShortcutSpec {
         lnk_path: &lnk_s,
         target: &trigger_s,

@@ -59,6 +59,7 @@ pub const TASK_LOGON_SERVICE_ACCOUNT: i32 = 5;
 pub const TASK_RUNLEVEL_HIGHEST: i32 = 1;
 pub const TASK_CREATE_OR_UPDATE: i32 = 6;
 pub const TASK_ACTION_EXEC: i32 = 0;
+pub const TASK_INSTANCES_PARALLEL: i32 = 0;
 pub const TASK_INSTANCES_IGNORE_NEW: i32 = 2;
 /// Prevent Task Scheduler from adding an allow ACE for the context principal (taskschd.h).
 pub const TASK_DONT_ADD_PRINCIPAL_ACE: i32 = 0x10;
@@ -471,6 +472,8 @@ pub struct TaskSpec<'a> {
     pub password: Option<&'a str>,
     pub description: String,
     pub exec_time_limit: String,
+    /// true = allow concurrent instances (global SYSTEM launcher); false = ignore new.
+    pub parallel: bool,
 }
 
 /// Register (create or update) a task. For TASK_LOGON_PASSWORD `password` is required;
@@ -510,7 +513,14 @@ pub fn register_task(spec: &TaskSpec<'_>) -> Result<(), String> {
     set.put_bool("DisallowStartIfOnBatteries", false)?;
     set.put_bool("StopIfGoingOnBatteries", false)?;
     set.put_bstr("ExecutionTimeLimit", &spec.exec_time_limit)?;
-    set.put_i4("MultipleInstances", TASK_INSTANCES_IGNORE_NEW)?;
+    set.put_i4(
+        "MultipleInstances",
+        if spec.parallel {
+            TASK_INSTANCES_PARALLEL
+        } else {
+            TASK_INSTANCES_IGNORE_NEW
+        },
+    )?;
     set.put_bool("Enabled", true)?;
     set.put_bool("Hidden", false)?;
     set.put_bool("WakeToRun", false)?;

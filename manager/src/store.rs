@@ -8,8 +8,11 @@
 //!       runtime\              (ONE shared runtime for all records):
 //!           SessionLauncher.exe / LauncherHelper.exe / SessionTrigger.exe
 //!           session-launcher.log / launcher-helper.log
-//!           records\<id>.ini  (per-record configuration; no per-record exe copies)
+//!           keys\<name>.key   (per-record launch capability: key + task name, readable
+//!                              only by that record's allowed users + admin/SYSTEM)
 //!
+//! `records.json` is the single configuration source for the runtime and is private
+//! (admin/SYSTEM read+write only).
 //! The program directory must be admin-only writable; `ops::ensure_layout` checks it.
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use session_launcher::record::name_error;
-use session_launcher::record::RecordConfig;
+use session_launcher::record::{key_path as record_key_path, valid_launch_key, GLOBAL_GAME_TASK, KEY_DIR};
 
 /// Directory containing the running manager executable (verbatim prefix stripped).
 pub fn root() -> PathBuf {
@@ -35,13 +38,13 @@ pub fn records_dir() -> PathBuf {
 pub fn runtime_root() -> PathBuf {
     root().join("runtime")
 }
-/// Shared runtime directory holding every record's `<id>.ini`.
-pub fn records_config_dir() -> PathBuf {
-    runtime_root().join(session_launcher::record::RECORD_CONFIG_DIR)
+/// Directory inside the shared runtime holding per-record capability key files.
+pub fn keys_dir() -> PathBuf {
+    runtime_root().join(KEY_DIR)
 }
-/// Configuration file of one record inside the shared runtime.
-pub fn record_config_path(id: &str) -> PathBuf {
-    session_launcher::record::config_path(&runtime_root(), id)
+/// Capability key file of one record (`runtime\keys\<记录名>.key`).
+pub fn key_path(name: &str) -> PathBuf {
+    record_key_path(&runtime_root(), name)
 }
 pub fn store_path() -> PathBuf {
     root().join("records.json")
@@ -79,6 +82,10 @@ pub struct Record {
     pub mode: String,
     #[serde(default)]
     pub created_at: String,
+    /// Per-record random launch key (64 hex chars) stored in the private records.json and
+    /// mirrored into runtime\keys\<name>.key (readable only by allowed users + admin/SYSTEM).
+    #[serde(default)]
+    pub launch_key: String,
 }
 
 fn default_mode() -> String {
@@ -114,34 +121,19 @@ impl Record {
     pub fn standard(&self) -> bool {
         self.mode.eq_ignore_ascii_case("standard")
     }
+
+    pub fn is_password(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("password")
+    }
     pub fn record_dir(&self) -> PathBuf {
         records_dir().join(&self.name)
     }
-    /// This record's configuration file in the shared runtime (`runtime\records\<id>.ini`).
-    pub fn config_path(&self) -> PathBuf {
-        record_config_path(&self.id)
+    /// This record's capability key file (`runtime\keys\<记录名>.key`).
+    pub fn key_path(&self) -> PathBuf {
+        key_path(&self.name)
     }
     pub fn target_dir(&self) -> PathBuf {
         self.record_dir()
-    }
-    pub fn config(&self) -> RecordConfig {
-        RecordConfig {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            admin_account: self.admin_account.clone(),
-            helper_task: self.helper_task.clone(),
-            game_task: self.game_task.clone(),
-            mode: if self.mode.is_empty() {
-                "password".to_string()
-            } else {
-                self.mode.clone()
-            },
-            allowed_sids: if self.standard() {
-                self.allowed_sids.clone()
-            } else {
-                Vec::new()
-            },
-        }
     }
 }
 
@@ -171,7 +163,7 @@ impl Store {
         let p = store_path();
         if p.try_exists().map_err(err)? {
             guard_path(&p)?;
-            session_launcher::util::verify_admin_only_file(&p)?;
+            ensure_private_file(&p)?;
         }
         match read_primary(&p) {
             Ok(Some(text)) => parse(text),
@@ -221,7 +213,14 @@ impl Store {
     }
     pub fn save(&mut self) -> Result<(), String> {
         self.validate()?;
-        commit(&store_path(), self)
+        commit(&store_path(), self)?;
+        let p = store_path();
+        ensure_private_file(&p)?;
+        let bak = p.with_extension("json.bak");
+        if bak.try_exists().map_err(err)? {
+            ensure_private_file(&bak)?;
+        }
+        Ok(())
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != FORMAT {
@@ -250,11 +249,12 @@ impl Store {
                 return Err("改名目标无效或与其他记录重名".into());
             }
             let id = &rec.id;
-            let (helper, game) = task_names(id);
+            let (helper, local_game) = task_names(id);
             let good_id = id.len() >= 2
                 && id.len() <= 32
                 && id.starts_with('r')
                 && id[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            let key_ok = valid_launch_key(&rec.launch_key);
             let standard = rec.standard();
             if standard {
                 let ok = rec.helper_task.is_empty()
@@ -265,11 +265,12 @@ impl Store {
                     && rec.allowed_sids.len() == rec.allowed_users.len()
                     && rec.allowed_sids.iter().all(|s| sid_ok(s))
                     && rec.allowed_users.iter().all(|u| valid_account(u))
+                    && rec.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
                     && rec.pending != "密码轮换"
                     && !rec.pending.starts_with("密码轮换/");
                 if !good_id
                     || !ids.insert(id.to_ascii_lowercase())
-                    || game != rec.game_task
+                    || !key_ok
                     || !ok
                     || !(matches!(
                         rec.pending.as_str(),
@@ -285,14 +286,17 @@ impl Store {
             }
             if !good_id
                 || !ids.insert(id.to_ascii_lowercase())
-                || game != rec.game_task
+                || !key_ok
                 || (rec.interactive()
                     && (!rec.helper_task.is_empty()
                         || rec.admin_created_by_tool
                         || rec.allowed_users.len() != 1
-                        || !rec.allowed_users[0].eq_ignore_ascii_case(&rec.admin_account)))
+                        || !rec.allowed_users[0].eq_ignore_ascii_case(&rec.admin_account)
+                        || rec.game_task != local_game))
                 || (!rec.interactive()
-                    && (!rec.mode.eq_ignore_ascii_case("password") || helper != rec.helper_task))
+                    && (!rec.mode.eq_ignore_ascii_case("password")
+                        || helper != rec.helper_task
+                        || !rec.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)))
                 || !valid_account(&rec.admin_account)
                 || rec.allowed_users.iter().any(|u| !valid_account(u))
                 || !(matches!(
@@ -390,7 +394,7 @@ pub fn new_record_id(store: &Store) -> String {
             now_unix() & 0xFFFFF,
             r.iter().map(|b| format!("{:02x}", b)).collect::<String>()
         );
-        if store.find(&id).is_none() && !record_config_path(&id).exists() {
+        if store.find(&id).is_none() {
             return id;
         }
         crate::ffi::random_bytes(&mut r);
@@ -408,7 +412,7 @@ pub fn task_names(id: &str) -> (String, String) {
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn ensure_dirs() -> Result<(), String> {
-    for d in [records_dir(), runtime_root(), records_config_dir()] {
+    for d in [records_dir(), runtime_root(), keys_dir()] {
         std::fs::create_dir_all(&d).map_err(|e| format!("mkdir '{}': {}", d.display(), e))?;
     }
     Ok(())
@@ -491,8 +495,17 @@ fn commit(p: &Path, s: &mut Store) -> Result<(), String> {
 pub fn backup() -> Result<Store, String> {
     let p = store_path().with_extension("json.bak");
     guard_path(&p)?;
-    session_launcher::util::verify_admin_only_file(&p)?;
+    ensure_private_file(&p)?;
     parse(read_primary(&p)?.ok_or("无备份")?)
+}
+
+/// Tighten a store file to private (admin/SYSTEM read+write only) and verify it.
+fn ensure_private_file(p: &Path) -> Result<(), String> {
+    if session_launcher::util::verify_private_file(p).is_ok() {
+        return Ok(());
+    }
+    crate::ops::harden_private_file(p)?;
+    session_launcher::util::verify_private_file(p)
 }
 pub fn recover() -> Result<(), String> {
     if Store::load().is_ok() {
@@ -507,8 +520,10 @@ pub fn recover() -> Result<(), String> {
             return Err("归档文件已存在，请稍后再试".into());
         }
         write_atomic(&archive, &fs::read(&p).map_err(err)?)?;
+        ensure_private_file(&archive)?;
     }
-    write_atomic(&p, s.loaded.unwrap().as_bytes())
+    write_atomic(&p, s.loaded.unwrap().as_bytes())?;
+    ensure_private_file(&p)
 }
 
 pub fn writer_lock() -> Result<fs::File, String> {
@@ -529,7 +544,7 @@ fn lock_at(p: &Path) -> Result<fs::File, String> {
 mod tests {
     use super::*;
     fn sample() -> Record {
-        serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-r123-Game"}"#).unwrap()
+        serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-Game","mode":"password","launch_key":"0123456789abcdef0123456789abcdef"}"#).unwrap()
     }
     #[test]
     fn reject_invalid_manifest() {

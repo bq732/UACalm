@@ -1,36 +1,32 @@
 use super::*;
 // A failed query must never be interpreted as a missing or outdated definition.
 fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String> {
-    let (name, exe, logon, expected) = if helper {
+    let runtime = store::runtime_root();
+    let (name, exe, args, logon, expected): (&str, &str, String, i32, &str) = if helper {
         (
-            &rec.helper_task,
+            rec.helper_task.as_str(),
             HELPER_EXE,
+            helper_task_args(&rec.id),
             tscom::TASK_LOGON_PASSWORD,
             rec.admin_sid.as_str(),
         )
     } else if rec.interactive() {
         (
-            &rec.game_task,
+            rec.game_task.as_str(),
             LAUNCHER_EXE,
+            interactive_task_args().to_string(),
             tscom::TASK_LOGON_INTERACTIVE_TOKEN,
             rec.admin_sid.as_str(),
         )
     } else {
         (
-            &rec.game_task,
+            session_launcher::record::GLOBAL_GAME_TASK,
             LAUNCHER_EXE,
+            game_task_args().to_string(),
             tscom::TASK_LOGON_SERVICE_ACCOUNT,
             "S-1-5-18",
         )
     };
-    let args = if helper {
-        helper_task_args(&rec.id)
-    } else if rec.interactive() {
-        interactive_task_args(&rec.id)
-    } else {
-        game_task_args(&rec.id)
-    };
-    let runtime = store::runtime_root();
     if !tscom::task_exists(name)? {
         return Ok(Some(format!("{name} 不存在")));
     }
@@ -63,7 +59,7 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
 }
 pub fn repair_plan(rec: &Record) -> Result<Maintenance, String> {
     let mut rebuild = rec.pending == "任务重建";
-    if !rec.interactive() && !rec.standard() {
+    if rec.is_password() {
         if let Some(reason) = definition_issue(rec, true)? {
             if rec.admin_created_by_tool {
                 return Err(format!(
@@ -89,8 +85,15 @@ fn task_checks(rec: &Record, helper: bool) -> Result<(), String> {
     } else {
         &rec.game_task
     };
+    let run_sids: Vec<String> = if helper {
+        Vec::new()
+    } else if rec.interactive() {
+        rec.allowed_sids.clone()
+    } else {
+        vec![session_launcher::record::AUTHENTICATED_USERS_SID.to_string()]
+    };
     let sd = tscom::get_task_sd_full(name)?;
-    let mut issues = sddl::check_task_locked(&sd, if helper { &[] } else { &rec.allowed_sids });
+    let mut issues = sddl::check_task_locked(&sd, &run_sids);
     issues.extend(sddl::task_owner_issue(&sd));
     if !issues.is_empty() {
         return Err(issues.join("；"));
@@ -101,7 +104,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     let mut out = Vec::new();
     let mut push = |ok: bool, text: String| out.push(CheckLine { ok, text });
 
-    // program directory (manager + runtime exes)
+    // program directory (manager + shared runtime)
     let root = store::root();
     match util::verify_admin_only_dir(&root) {
         Ok(()) => push(true, format!("程序目录 '{}' 仅管理员可写", root.display())),
@@ -120,7 +123,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         push(false, format!("记录目录缺失: {}", dir.display()));
     }
 
-    // shared runtime directory + per-record config + shared executables
+    // shared runtime directory, keys directory, private records.json
     let runtime = store::runtime_root();
     match util::verify_admin_only_dir(&runtime) {
         Ok(()) => push(
@@ -129,37 +132,43 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
         ),
         Err(e) => push(false, format!("共用运行目录 ACL 异常: {}", e)),
     }
-    let configs = store::records_config_dir();
-    match util::verify_admin_only_dir(&configs) {
-        Ok(()) => push(true, "运行配置目录仅管理员可写".to_string()),
-        Err(e) => push(false, format!("运行配置目录 ACL 异常: {}", e)),
+    let keys = store::keys_dir();
+    match util::verify_admin_only_dir(&keys) {
+        Ok(()) => push(true, "启动凭证目录仅管理员可写".to_string()),
+        Err(e) => push(false, format!("启动凭证目录 ACL 异常: {}", e)),
     }
-    let ini = record.config_path();
-    if ini.is_file() {
-        match session_launcher::record::RecordConfig::load(&ini) {
-            Ok(c) => {
-                let same = c.id == record.id
-                    && c.name == record.name
-                    && util::verify_admin_only_file(&ini).is_ok()
-                    && c.admin_account.eq_ignore_ascii_case(&record.admin_account)
-                    && c.helper_task == record.helper_task
-                    && c.game_task == record.game_task
-                    && c.mode.eq_ignore_ascii_case(&record.mode)
-                    && (!record.standard() || c.allowed_sids == record.allowed_sids);
-                push(
-                    same,
-                    if same {
-                        "运行配置与记录一致".to_string()
-                    } else {
-                        "运行配置内容与记录不一致（请执行全面修复）".to_string()
-                    },
-                );
-            }
-            Err(e) => push(false, format!("运行配置读取失败: {}", e)),
+    let store_file = store::store_path();
+    match util::verify_private_file(&store_file) {
+        Ok(()) => push(true, "records.json 仅管理员/SYSTEM 可读写".to_string()),
+        Err(e) => push(false, format!("records.json 权限异常: {}", e)),
+    }
+
+    // this record's capability key file
+    let key_file = record.key_path();
+    if key_file.is_file() {
+        match (util::verify_key_file(&key_file, &record.allowed_sids), std::fs::read_to_string(&key_file)) {
+            (Ok(()), Ok(text)) => match util::parse_key_file(&text) {
+                Ok(kf) => {
+                    let same = kf.key == record.launch_key && kf.task == record.game_task;
+                    push(
+                        same,
+                        if same {
+                            "启动凭证文件与记录一致".to_string()
+                        } else {
+                            "启动凭证文件内容与记录不一致（请执行全面修复）".to_string()
+                        },
+                    );
+                }
+                Err(e) => push(false, format!("启动凭证文件内容无效: {}", e)),
+            },
+            (Err(e), _) => push(false, format!("启动凭证文件权限异常: {}", e)),
+            (_, Err(e)) => push(false, format!("启动凭证文件无法读取: {}", e)),
         }
     } else {
-        push(false, format!("运行配置缺失: {}", ini.display()));
+        push(false, format!("启动凭证文件缺失: {}", key_file.display()));
     }
+
+    // shared runtime executables
     for (exe, bytes) in runtime_payload() {
         let p = runtime.join(exe);
         match std::fs::read(&p) {
@@ -188,63 +197,63 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
             Err(e) => push(false, format!("可提权用户异常：{}", e)),
         }
     } else {
-    match accounts::query(&record.admin_account) {
-        Ok((exists, enabled, is_admin)) => {
-            push(
-                exists,
-                format!(
-                    "管理员账户 '{}' {}",
-                    record.admin_account,
-                    if exists { "存在" } else { "不存在" }
-                ),
-            );
-            if exists {
+        match accounts::query(&record.admin_account) {
+            Ok((exists, enabled, is_admin)) => {
                 push(
-                    enabled,
-                    if enabled {
-                        "账户已启用".to_string()
-                    } else {
-                        "账户被禁用".to_string()
-                    },
+                    exists,
+                    format!(
+                        "管理员账户 '{}' {}",
+                        record.admin_account,
+                        if exists { "存在" } else { "不存在" }
+                    ),
                 );
-                push(
-                    is_admin,
-                    if is_admin {
-                        "账户在 Administrators 组".to_string()
-                    } else {
-                        "账户不在 Administrators 组".to_string()
-                    },
-                );
-                if record.interactive() {
+                if exists {
                     push(
-                        true,
-                        format!(
-                            "免打扰白名单模式：可提权用户固定为管理员账户本身（{}）",
-                            record.admin_account
-                        ),
+                        enabled,
+                        if enabled {
+                            "账户已启用".to_string()
+                        } else {
+                            "账户被禁用".to_string()
+                        },
                     );
-                } else {
-                    match accounts::is_microsoft_account(&record.admin_account) {
-                        Ok(true) => push(false, "管理员账户是 Microsoft 账户：存储密码模式不应保存微软账户密码（S4U 下 DPAPI 也不可用），请改用“新建专用本地管理员”或“免打扰白名单”模式".to_string()),
-                        Ok(false) => push(true, "管理员账户为本地账户（可使用存储密码模式）".to_string()),
-                        Err(e) => push(false, format!("无法判断管理员账户是否为 Microsoft 账户: {}", e)),
-                    }
-                    match read_policy(&record.admin_account, Some(&record.admin_sid)) {
-                        Ok(state) => {
-                            let r = state.before.rights;
-                            push(true,format!("Windows 直接分配的拒绝登录策略 · 本地{}，网络{}，远程桌面{}，服务{}",yn(r.interactive),yn(r.network),yn(r.remote_interactive),yn(r.service)));
-                            push(
-                                true,
-                                format!("登录界面隐藏状态 · {}", yn(state.before.hidden)),
-                            );
+                    push(
+                        is_admin,
+                        if is_admin {
+                            "账户在 Administrators 组".to_string()
+                        } else {
+                            "账户不在 Administrators 组".to_string()
+                        },
+                    );
+                    if record.interactive() {
+                        push(
+                            true,
+                            format!(
+                                "免打扰白名单模式：可提权用户固定为管理员账户本身（{}）",
+                                record.admin_account
+                            ),
+                        );
+                    } else {
+                        match accounts::is_microsoft_account(&record.admin_account) {
+                            Ok(true) => push(false, "管理员账户是 Microsoft 账户：存储密码模式不应保存微软账户密码（S4U 下 DPAPI 也不可用），请改用“新建专用本地管理员”或“免打扰白名单”模式".to_string()),
+                            Ok(false) => push(true, "管理员账户为本地账户（可使用存储密码模式）".to_string()),
+                            Err(e) => push(false, format!("无法判断管理员账户是否为 Microsoft 账户: {}", e)),
                         }
-                        Err(e) => push(false, format!("读取系统登录策略失败。{e}")),
+                        match read_policy(&record.admin_account, Some(&record.admin_sid)) {
+                            Ok(state) => {
+                                let r = state.before.rights;
+                                push(true,format!("Windows 直接分配的拒绝登录策略 · 本地{}，网络{}，远程桌面{}，服务{}",yn(r.interactive),yn(r.network),yn(r.remote_interactive),yn(r.service)));
+                                push(
+                                    true,
+                                    format!("登录界面隐藏状态 · {}", yn(state.before.hidden)),
+                                );
+                            }
+                            Err(e) => push(false, format!("读取系统登录策略失败。{e}")),
+                        }
                     }
                 }
             }
+            Err(e) => push(false, format!("查询管理员账户失败: {}", e)),
         }
-        Err(e) => push(false, format!("查询管理员账户失败: {}", e)),
-    }
     }
 
     // tasks
@@ -255,18 +264,22 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     if !record.pending.is_empty() {
         push(false, format!("{}尚未完成", record.pending))
     }
-    for helper in [false, true] {
-        if helper && (record.interactive() || record.standard()) {
-            continue;
+    if record.is_password() {
+        for (helper, label) in [(true, "凭据任务"), (false, "全局启动任务")] {
+            match task_checks(record, helper) {
+                Ok(()) => push(true, format!("{}身份、操作、触发器与权限正常", label)),
+                Err(e) => push(false, format!("{}异常：{}", label, e)),
+            }
         }
-        let label = if helper {
-            "凭据任务"
-        } else {
-            "启动任务"
-        };
-        match task_checks(record, helper) {
-            Ok(()) => push(true, format!("{}身份、操作、触发器与权限正常", label)),
-            Err(e) => push(false, format!("{}异常：{}", label, e)),
+    } else if record.standard() {
+        match task_checks(record, false) {
+            Ok(()) => push(true, "全局启动任务身份、操作、触发器与权限正常".into()),
+            Err(e) => push(false, format!("全局启动任务异常：{}", e)),
+        }
+    } else {
+        match task_checks(record, false) {
+            Ok(()) => push(true, "启动任务身份、操作、触发器与权限正常".into()),
+            Err(e) => push(false, format!("启动任务异常：{}", e)),
         }
     }
     out
