@@ -824,9 +824,11 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
     let lnk_path = desktop.join(desktop_shortcut_name(&rel_clean));
     let lnk_s = util::display_path(&lnk_path);
     let trigger_s = util::display_path(&trigger);
-    let workdir = util::display_path(&runtime);
-    // Shared trigger takes the record name (quoted) followed by the relative target.
-    let args = format!("\"{}\" \"{}\"", record.name, rel_clean);
+    // Arguments stay a single quoted relative target. The root that target is relative to
+    // is the record folder `records\<记录名>`, supplied as the shortcut's working directory
+    // ("起始位置"); SessionTrigger validates that directory is a real record folder.
+    let workdir = util::display_path(&record.target_dir());
+    let args = format!("\"{}\"", rel_clean);
     com::create_shortcut(&com::ShortcutSpec {
         lnk_path: &lnk_s,
         target: &trigger_s,
@@ -834,7 +836,7 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
         workdir: Some(&workdir),
         icon_path: Some(&icon_path),
         icon_index,
-        description: Some(&format!("启动 {}", rel_clean)),
+        description: Some(&format!("启动 {}（记录 {}）", rel_clean, record.name)),
     })?;
     Ok(lnk_path)
 }

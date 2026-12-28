@@ -37,6 +37,39 @@ const RUNTIME_STAMP: &str = runtime_blobs::STAMP;
 
 use store::{Record, Store};
 
+/// Overview cards in display order. The trailing value is the mode index passed to
+/// `Destination::New`: 0 = 专用管理员账户, 1 = 免打扰白名单, 2 = 标准用户提权.
+/// Keep this explicit so visual order and the mode opened by each button never drift apart.
+const OVERVIEW_CARDS: [(&str, &str, &str, &str, bool, u8); 3] = [
+    (
+        "专用管理员账户",
+        "为指定用户管理白名单，使用独立的本地管理员账户和两个计划任务。",
+        "新建专用账户记录",
+        "双任务",
+        false,
+        0,
+    ),
+    (
+        "标准用户提权",
+        "名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行白名单程序。不建账户、不存密码。",
+        "新建标准用户记录",
+        "单任务",
+        true,
+        2,
+    ),
+    (
+        "免打扰白名单",
+        "供已有管理员本人使用。只在本人登录时可用，无需保存账户密码。",
+        "新建免打扰记录",
+        "单任务",
+        true,
+        1,
+    ),
+];
+
+const DPAPI_WARNING: &str =
+    "注意：标准用户提权模式启动的程序无法使用 DPAPI 解密；需要 DPAPI 的程序请优先选择另外两种模式。";
+
 fn main() {
     // Require elevation: relaunch via UAC when started as a filtered token.
     if !session_launcher::util::current_elevated() {
@@ -584,6 +617,39 @@ impl App {
                     ui.disable();
                 }
                 ui.add_space(4.);
+                let overview_active = self.selected.is_none() && self.new_form.is_none();
+                let (home_rect, home_response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 36.),
+                    egui::Sense::click(),
+                );
+                {
+                    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(home_rect));
+                    if overview_active || home_response.hovered() {
+                        p.rect_filled(home_rect, 6, pal.card);
+                    }
+                    if overview_active {
+                        p.rect_filled(
+                            egui::Rect::from_center_size(
+                                home_rect.left_center() + egui::vec2(2., 0.),
+                                egui::vec2(3., 20.),
+                            ),
+                            2,
+                            pal.accent,
+                        );
+                    }
+                    let color = if overview_active { pal.ink } else { pal.mute };
+                    p.text(
+                        home_rect.left_center() + egui::vec2(13., 0.),
+                        egui::Align2::LEFT_CENTER,
+                        icon_text("\u{E80F}", "主页"),
+                        egui::FontId::proportional(15.),
+                        color,
+                    );
+                }
+                if home_response.clicked() {
+                    self.navigate(Destination::Overview, &ctx);
+                }
+                ui.add_space(4.);
                 ui.horizontal(|ui| {
                     ui.strong(icon_text("\u{E8A9}", "启动记录"));
                     badge(ui, &self.store.records.len().to_string(), false);
@@ -715,31 +781,8 @@ impl App {
                         "选择左侧记录查看授权、启动目标和检查结果。",
                     );
                     ui.columns(3, |cols| {
-                        for (i, (label, desc, action, badge_text, good)) in [
-                            (
-                                "专用管理员账户",
-                                "为指定用户管理白名单，使用独立的本地管理员账户和两个计划任务。",
-                                "新建专用账户记录",
-                                "双任务",
-                                false,
-                            ),
-                            (
-                                "标准用户提权",
-                                "名单内的标准用户触发后，以本人身份获得一次性管理员令牌运行白名单程序。不建账户、不存密码。",
-                                "新建标准用户记录",
-                                "单任务",
-                                true,
-                            ),
-                            (
-                                "免打扰白名单",
-                                "供已有管理员本人使用。只在本人登录时可用，无需保存账户密码。",
-                                "新建免打扰记录",
-                                "单任务",
-                                true,
-                            ),
-                        ]
-                        .iter()
-                        .enumerate()
+                        for (i, (label, desc, action, badge_text, good, mode)) in
+                            OVERVIEW_CARDS.iter().enumerate()
                         {
                             surface(&cols[i]).show(&mut cols[i], |ui| {
                                 ui.set_width(ui.available_width());
@@ -754,9 +797,12 @@ impl App {
                                 ui.add_space(3.);
                                 ui.label(RichText::new(*label).size(19.).strong());
                                 ui.label(RichText::new(*desc).color(pal.mute).size(14.));
+                                if *mode == 2 {
+                                    ui.label(RichText::new(DPAPI_WARNING).color(pal.red).size(12.5));
+                                }
                                 ui.add_space(6.);
                                 if ui.horizontal(|ui| primary(ui, action)).inner {
-                                    self.navigate(Destination::New(i as u8),&ctx);
+                                    self.navigate(Destination::New(*mode),&ctx);
                                 }
                             });
                         }
@@ -917,7 +963,10 @@ impl App {
                         if tab(ui,"标准用户提权",form.standard){form.standard=true;form.interactive=false;}
                         if tab(ui,"免打扰白名单",form.interactive){form.interactive=true;form.standard=false;}
                     });
-                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码。"}else if form.standard{"名单内的标准用户运行白名单程序时，以本人身份获得一次性管理员令牌；不建账户、不存密码。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存。"});});
+                    muted(ui,if form.interactive{"仅限管理员本人使用，支持微软账户，不保存密码。"}else if form.standard{"名单内的标准用户运行白名单程序时，以本人身份获得一次性管理员令牌；不建账户、不存密码。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存。"});
+                    if form.standard {
+                        ui.colored_label(palette(ui).red, DPAPI_WARNING);
+                    }});
                 ui.separator();
                 field(ui,"管理员账户",|ui|{if form.standard {
                         form.existing_pw.zeroize();
@@ -1105,6 +1154,9 @@ impl App {
             })
             .color(pal.mute),
         );
+        if rec.standard() {
+            ui.colored_label(pal.red, DPAPI_WARNING);
+        }
         if !rec.pending.is_empty() {
             let message = if rec.rotation_resume().is_some() {
                 "密码轮换尚未完成，凭据可能不同步。请在「维护」中重新确认轮换，再继续之前的操作。"
@@ -1509,10 +1561,100 @@ mod ui_tests {
                 };
             let heading = visible_rect("管理启动记录");
             let first = visible_rect("新建专用账户记录");
+            let standard = visible_rect("新建标准用户记录");
             let second = visible_rect("新建免打扰记录");
             assert!(visible_rect("启动管理").bottom() < heading.top());
             assert!(heading.bottom() < first.top() && first.right() < second.left());
+            assert!(first.right() < standard.left() && standard.right() < second.left());
         }
+    }
+
+    #[test]
+    fn overview_cards_open_the_mode_named_on_the_card() {
+        let mode = |label: &str| {
+            OVERVIEW_CARDS
+                .iter()
+                .find(|c| c.0 == label)
+                .map(|c| c.5)
+                .expect("card")
+        };
+        assert_eq!(mode("专用管理员账户"), 0);
+        assert_eq!(mode("标准用户提权"), 2);
+        assert_eq!(mode("免打扰白名单"), 1);
+        // Destination::New maps 0 -> password, 1 -> interactive, 2 -> standard.
+        let form_for = |mode: u8| {
+            let mut form = NewForm::default();
+            form.interactive = mode == 1;
+            form.standard = mode == 2;
+            form
+        };
+        assert!(!form_for(mode("专用管理员账户")).interactive);
+        assert!(!form_for(mode("专用管理员账户")).standard);
+        assert!(form_for(mode("标准用户提权")).standard);
+        assert!(!form_for(mode("标准用户提权")).interactive);
+        assert!(form_for(mode("免打扰白名单")).interactive);
+        assert!(!form_for(mode("免打扰白名单")).standard);
+    }
+
+    #[test]
+    fn home_navigation_returns_to_overview_from_new_form() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        setup_fonts(&ctx);
+        let mut app = App::empty();
+        app.start_form();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 780.));
+        let has = |out: &egui::FullOutput, needle: &str| {
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                _ => false,
+            })
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(app.new_form.is_some());
+        assert!(has(&out, "主页"));
+        assert!(!has(&out, "管理启动记录"));
+        let home = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("主页") => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("home nav");
+        let events = vec![
+            egui::Event::PointerMoved(home),
+            egui::Event::PointerButton {
+                pos: home,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: home,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        assert!(app.new_form.is_none());
+        assert!(has(&out, "管理启动记录"));
     }
 
     #[test]

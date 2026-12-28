@@ -50,7 +50,7 @@ impl Destination {
         match self {
             Self::New(_) => "放弃并新建",
             Self::Select(_) => "放弃并切换",
-            Self::Overview => "放弃创建",
+            Self::Overview => "放弃修改",
             Self::Close => "放弃并退出",
         }
     }

@@ -736,6 +736,37 @@ pub fn record_target_dir(install: &Path, name: &str) -> Result<PathBuf, String> 
     Ok(dir)
 }
 
+/// Resolve the record selected by the trigger's current directory. Desktop shortcuts set
+/// their working directory ("起始位置") to `<install>\records\<记录名>` and pass only the
+/// relative target, so the record name is the base directory itself. The directory must be
+/// exactly one real admin-only record folder directly under `<install>\records`.
+pub fn record_from_current_dir() -> Result<(PathBuf, String, PathBuf), String> {
+    let runtime = runtime_dir()?;
+    let install = runtime_layout(&runtime)?;
+    let cwd = std::env::current_dir().map_err(|e| format!("无法读取当前目录: {e}"))?;
+    let cwd = std::fs::canonicalize(&cwd)
+        .map_err(|e| format!("无法访问当前目录 '{}': {e}", cwd.display()))?;
+    let records = std::fs::canonicalize(install.join("records"))
+        .map_err(|e| format!("无法访问 records 目录: {e}"))?;
+    if cwd.parent() != Some(records.as_path()) {
+        return Err(
+            "当前目录必须是某条记录的启动目标目录（records\\<记录名>）——请使用桌面快捷方式，或在记录目录中运行"
+                .into(),
+        );
+    }
+    let name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("无法从当前目录读取记录名称")?
+        .to_string();
+    let dir = record_target_dir(&install, &name)?;
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| format!("无法访问记录目录: {e}"))?;
+    if canonical != cwd {
+        return Err("当前目录与记录目录不一致".into());
+    }
+    Ok((install, name, cwd))
+}
+
 /// Verify the shared layout without reading the private store (used by SessionTrigger to list
 /// targets for a record). Returns `<install>`.
 pub fn runtime_install_root() -> Result<PathBuf, String> {

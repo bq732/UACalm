@@ -40,7 +40,10 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(19, 20, 22),
             line: glass(255, 255, 255, 29),
             tint: rgb(41, 69, 88),
-            card: glass(44, 45, 48, 150),
+            // Match the light theme's card: the frame stays translucent (~0.60) while the
+            // card is nearly solid on top (~0.93 combined over frame + pane), so cards never
+            // read as transparent as the surrounding Acrylic frame.
+            card: glass(44, 45, 48, 198),
             control: rgb(56, 58, 62),
             // Layers tuned like Arke's Acrylic material: the frame (sidebar + caption) is
             // the base layer at ~0.60 opacity; the content pane adds ~0.20 more on top
@@ -261,4 +264,41 @@ pub fn check_group(ui: &mut Ui, rights: &mut crate::accounts::DenyRights) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn over(bottom: f32, top_alpha: u8) -> f32 {
+        let top = top_alpha as f32 / 255.;
+        1. - (1. - bottom) * (1. - top)
+    }
+
+    #[test]
+    fn card_is_more_opaque_than_the_frame_in_both_themes() {
+        for dark in [false, true] {
+            let c = colors(dark);
+            assert!(
+                c.card.a() > c.base.a(),
+                "dark={dark}: card alpha {} should be higher than frame alpha {}",
+                c.card.a(),
+                c.base.a()
+            );
+        }
+    }
+
+    #[test]
+    fn card_effective_opacity_matches_between_themes() {
+        let effective = |dark: bool| {
+            let c = colors(dark);
+            let frame = over(c.base.a() as f32 / 255., c.pane.a());
+            over(frame, c.card.a())
+        };
+        let (light, dark) = (effective(false), effective(true));
+        assert!(
+            (light - dark).abs() < 0.01,
+            "card opacity light={light:.3} dark={dark:.3}"
+        );
+    }
 }
