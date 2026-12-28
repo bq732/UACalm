@@ -46,8 +46,7 @@ struct USER_INFO_24 {
 
 /// True if the local account is linked to a Microsoft account (MSA / "internet identity").
 /// Such accounts must NOT be used with the stored-password task: the MSA password would have
-/// to be handed to Task Scheduler, and S4U (no stored password) cannot decrypt DPAPI data
-/// for them. Dedicated local admin accounts are the supported path.
+/// to be handed to Task Scheduler. Dedicated local admin accounts are the supported path.
 pub fn is_microsoft_account(name: &str) -> Result<bool, String> {
     unsafe {
         let w = wide(name);
