@@ -547,19 +547,22 @@ fn launch_elevated(
     };
     log(&format!("Launching program: {}", spec.exe));
 
-    // Last-moment re-check: the program / working directory must still resolve to the same
-    // admin-only-writable locations (guards against a writable ancestor being swapped for a
-    // junction while the helper token was being acquired).
-    if let Err(e) = revalidate_spec(spec) {
-        log(&format!("Pre-launch re-validation failed: {}", e));
-        unsafe {
-            if !env.is_null() {
-                DestroyEnvironmentBlock(env);
+    // Lock the program file before the final path/ACL re-check and keep the guard open
+    // through CreateProcessAsUser: after opening with share mode READ only, nobody can
+    // overwrite, delete or rename the executable before the child's image is mapped.
+    let locked = match lock_validated_program(spec) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log(&format!("Pre-launch re-validation failed: {}", e));
+            unsafe {
+                if !env.is_null() {
+                    DestroyEnvironmentBlock(env);
+                }
+                CloseHandle(primary);
             }
-            CloseHandle(primary);
+            return Err(format!("pre-launch re-validation failed: {}", e));
         }
-        return Err(format!("pre-launch re-validation failed: {}", e));
-    }
+    };
 
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     let ok = unsafe {
@@ -592,6 +595,7 @@ fn launch_elevated(
     if ok == 0 {
         return Err(format!("CreateProcessAsUser failed: {}", err));
     }
+    drop(locked);
     Ok(pid)
 }
 
@@ -944,10 +948,6 @@ fn run_interactive(
         rel,
         display_path(target_path)
     ));
-    if let Err(e) = revalidate_spec(spec) {
-        log(&format!("ERROR: pre-launch re-validation failed: {}", e));
-        return;
-    }
     match spawn_as_self(spec) {
         Ok(pid) => log(&format!(
             "Launched ELEVATED as the interactive user (self). PID={}",
@@ -961,6 +961,8 @@ fn run_interactive(
 /// Launch the validated program directly with our own (already elevated) token. The child
 /// inherits the interactive logon session (DPAPI, network credentials, profile, desktop).
 fn spawn_as_self(spec: &LaunchSpec) -> Result<u32, String> {
+    let locked = lock_validated_program(spec)
+        .map_err(|e| format!("pre-launch re-validation failed: {}", e))?;
     let app_wide = to_wide(&spec.exe);
     let mut cmdline_wide = spec.cmdline.clone();
     let workdir_wide = spec.workdir.as_deref().map(to_wide).unwrap_or_default();
@@ -1011,6 +1013,7 @@ fn spawn_as_self(spec: &LaunchSpec) -> Result<u32, String> {
     if ok == 0 {
         return Err(format!("CreateProcess failed: {}", err));
     }
+    drop(locked);
     Ok(pid)
 }
 
@@ -1444,10 +1447,13 @@ fn launch_standard(spec: &LaunchSpec, session: &StandardSession) -> Result<u32, 
         unsafe { CloseHandle(primary) };
         return Err("S4U token is not elevated (filtered token and no linked token)".into());
     }
-    if let Err(e) = revalidate_spec(spec) {
-        unsafe { CloseHandle(primary) };
-        return Err(format!("pre-launch re-validation failed: {}", e));
-    }
+    let _locked = match lock_validated_program(spec) {
+        Ok(lock) => lock,
+        Err(e) => {
+            unsafe { CloseHandle(primary) };
+            return Err(format!("pre-launch re-validation failed: {}", e));
+        }
+    };
     let mut env: *mut c_void = std::ptr::null_mut();
     if unsafe { CreateEnvironmentBlock(&mut env, primary, 0) } == 0 {
         env = std::ptr::null_mut();

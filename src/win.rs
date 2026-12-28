@@ -223,6 +223,12 @@ extern "system" {
         dwFlagsAndAttributes: DWORD,
         hTemplateFile: HANDLE,
     ) -> HANDLE;
+    pub fn GetFinalPathNameByHandleW(
+        hFile: HANDLE,
+        lpszFilePath: LPWSTR,
+        cchFilePath: DWORD,
+        dwFlags: DWORD,
+    ) -> DWORD;
 }
 
 #[link(name = "advapi32")]
@@ -340,6 +346,8 @@ extern "system" {
 // --- generic rights / file access ----------------------------------------
 pub const READ_CONTROL: DWORD = 0x0002_0000;
 pub const FILE_READ_ATTRIBUTES: DWORD = 0x0000_0080;
+pub const FILE_GENERIC_READ: DWORD = 0x0012_0089;
+pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_ALL: DWORD = 0x0000_0007;
 pub const OPEN_EXISTING: DWORD = 0x0000_0003;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;

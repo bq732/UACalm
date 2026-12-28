@@ -1533,7 +1533,6 @@ mod tests {
 
     #[test]
     fn template_matching() {
-        // no variables -> exact match
         assert!(template_matches(
             r"D:\Games\A\app.exe",
             r"d:\games\a\app.exe"
@@ -1578,6 +1577,92 @@ mod tests {
             r"%SystemDrive%\%DIRNAME%\tool.exe",
             r"C:\SomeDir\tool.exe"
         ));
+    }
+
+    #[test]
+    fn program_lock_denies_write_and_delete_until_dropped() {
+        let p = std::env::temp_dir().join(format!("sesslaunch-lock-{}.tmp", std::process::id()));
+        std::fs::write(&p, b"fixture").unwrap();
+        let shown = display_path(&p);
+        let w = to_wide(&shown);
+        let locked = open_read_lock(&shown).unwrap();
+        for access in [0x4000_0000u32 /* GENERIC_WRITE */, 0x0001_0000 /* DELETE */] {
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    access,
+                    FILE_SHARE_ALL,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(
+                h.is_null() || h == INVALID_HANDLE_VALUE,
+                "access 0x{access:08X} must fail while locked"
+            );
+        }
+        // The locked handle resolves to the same normalized path.
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(locked.handle, buf.as_mut_ptr(), buf.len() as DWORD, 0)
+        };
+        assert!(len > 0 && len as usize <= buf.len());
+        let final_path = display_path(Path::new(&from_wide_slice(&buf[..len as usize])));
+        assert_eq!(final_path.to_lowercase(), shown.to_lowercase());
+        drop(locked);
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                0x4000_0000,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!h.is_null() && h != INVALID_HANDLE_VALUE);
+        unsafe { CloseHandle(h) };
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn locked_program_can_still_be_created() {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let src = Path::new(&sysroot).join("System32").join("where.exe");
+        let p = std::env::temp_dir().join(format!("sesslaunch-start-{}.exe", std::process::id()));
+        std::fs::copy(&src, &p).unwrap();
+        let shown = display_path(&p);
+        let locked = open_read_lock(&shown).unwrap();
+        let app = to_wide(&shown);
+        let mut cmd = join_args(&[shown.encode_utf16().collect(), vec![0]]);
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                CREATE_NO_WINDOW,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        assert!(ok != 0, "CreateProcess with locked exe failed: {}", last_error_string());
+        unsafe {
+            WaitForSingleObject(pi.hProcess, 10_000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        drop(locked);
+        std::fs::remove_file(&p).unwrap();
     }
 }
 
@@ -1833,7 +1918,7 @@ pub fn verify_key_file(file: &Path, allowed_sids: &[String]) -> Result<(), Strin
 
 /// Final check immediately before `CreateProcessAsUser`: the validated paths must still
 /// resolve to themselves (no junction/rename swap of a writable ancestor directory) and still
-/// be admin-only writable. Shrinks the check-to-launch window to microseconds.
+/// be admin-only writable.
 pub fn revalidate_spec(spec: &LaunchSpec) -> Result<(), String> {
     let ep = PathBuf::from(&spec.exe);
     let ec = std::fs::canonicalize(&ep)
@@ -1863,4 +1948,85 @@ pub fn revalidate_spec(spec: &LaunchSpec) -> Result<(), String> {
             .map_err(|e| format!("working directory no longer trusted: {}", e))?;
     }
     Ok(())
+}
+
+/// Read-only handle opened on the validated program without `FILE_SHARE_WRITE` or
+/// `FILE_SHARE_DELETE`, so the executable cannot be overwritten, replaced or renamed while
+/// the handle is alive (the same pattern run-admin-gate uses for its exe hold). Kept open
+/// across the final path/ACL re-check and `CreateProcess*`: once the process is created
+/// Windows keeps its image section mapped, so the file stays protected while it runs.
+pub struct LockedProgram {
+    handle: HANDLE,
+}
+// A kernel file handle is valid across threads; the handle only needs to outlive the call.
+unsafe impl Send for LockedProgram {}
+impl Drop for LockedProgram {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Open `path` read-only with share mode READ only (denies write/delete/rename).
+fn open_read_lock(path: &str) -> Result<LockedProgram, String> {
+    let w = to_wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "cannot open '{}': {}",
+            path,
+            last_error_string()
+        ));
+    }
+    Ok(LockedProgram { handle })
+}
+
+/// Lock the program file and revalidate everything immediately before launch:
+///   * open `spec.exe` read-only with share mode READ only (denies write/delete/rename);
+///   * resolve the path FROM THE HANDLE and require it to equal `spec.exe`;
+///   * re-check program file/parent ACL and working directory as before.
+/// The returned guard must stay alive until `CreateProcess*` returns.
+pub fn lock_validated_program(spec: &LaunchSpec) -> Result<LockedProgram, String> {
+    let locked = open_read_lock(&spec.exe)
+        .map_err(|e| format!("program path '{}' cannot be locked: {}", spec.exe, e))?;
+    let mut buf = vec![0u16; 32768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            locked.handle,
+            buf.as_mut_ptr(),
+            buf.len() as DWORD,
+            0,
+        )
+    };
+    if len == 0 || len as usize >= buf.len() {
+        return Err(format!(
+            "cannot resolve locked program path '{}': {}",
+            spec.exe,
+            last_error_string()
+        ));
+    }
+    let final_path = from_wide_slice(&buf[..len as usize]);
+    let final_display = display_path(Path::new(&final_path));
+    if !eq_path_str(&final_display, &spec.exe) {
+        return Err(format!(
+            "program path '{}' is now '{}' (path changed before launch)",
+            spec.exe, final_display
+        ));
+    }
+    // Handle holds the file against replacement; revalidate ACL and working directory.
+    revalidate_spec(spec)?;
+    Ok(locked)
 }
