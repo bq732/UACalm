@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use session_launcher::record::name_error;
-use session_launcher::record::{key_path as record_key_path, valid_launch_key, GLOBAL_GAME_TASK, KEY_DIR};
+use session_launcher::record::{global_game_task_for, key_path as record_key_path, valid_launch_key, KEY_DIR};
 
 /// Directory containing the running manager executable (verbatim prefix stripped).
 pub fn root() -> PathBuf {
@@ -31,6 +31,12 @@ pub fn root() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .expect("无法确定程序目录，已停止");
     PathBuf::from(session_launcher::util::display_path(&dir))
+}
+/// This installation's global SYSTEM task name (`Elevate-Game-<hash of program dir>`).
+/// Per-installation so multiple deployments on one computer do not share or overwrite
+/// each other's task when created, repaired, ensured at startup or deleted.
+pub fn global_game_task() -> String {
+    global_game_task_for(&root())
 }
 pub fn records_dir() -> PathBuf {
     root().join("records")
@@ -226,6 +232,7 @@ impl Store {
         if self.version != FORMAT {
             return Err("无法识别的清单版本".into());
         }
+        let global_task = global_game_task();
         let mut names = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
         for rec in &self.records {
@@ -265,7 +272,7 @@ impl Store {
                     && rec.allowed_sids.len() == rec.allowed_users.len()
                     && rec.allowed_sids.iter().all(|s| sid_ok(s))
                     && rec.allowed_users.iter().all(|u| valid_account(u))
-                    && rec.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+                    && rec.game_task.eq_ignore_ascii_case(&global_task)
                     && rec.pending != "密码轮换"
                     && !rec.pending.starts_with("密码轮换/");
                 if !good_id
@@ -296,7 +303,7 @@ impl Store {
                 || (!rec.interactive()
                     && (!rec.mode.eq_ignore_ascii_case("password")
                         || helper != rec.helper_task
-                        || !rec.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)))
+                        || !rec.game_task.eq_ignore_ascii_case(&global_task)))
                 || !valid_account(&rec.admin_account)
                 || rec.allowed_users.iter().any(|u| !valid_account(u))
                 || !(matches!(
@@ -544,7 +551,9 @@ fn lock_at(p: &Path) -> Result<fs::File, String> {
 mod tests {
     use super::*;
     fn sample() -> Record {
-        serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-Game","mode":"password","launch_key":"0123456789abcdef0123456789abcdef"}"#).unwrap()
+        let mut r: Record = serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-Game-0000000000000000","mode":"password","launch_key":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        r.game_task = global_game_task();
+        r
     }
     #[test]
     fn reject_invalid_manifest() {

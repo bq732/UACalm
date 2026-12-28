@@ -6,7 +6,7 @@ use crate::store::{self, Record, Store};
 use crate::{identity, tscom};
 
 use session_launcher::com;
-use session_launcher::record::{AUTHENTICATED_USERS_SID, GLOBAL_GAME_TASK};
+use session_launcher::record::AUTHENTICATED_USERS_SID;
 use session_launcher::util;
 use session_launcher::win;
 
@@ -482,19 +482,20 @@ fn helper_task_args(id: &str) -> String {
     format!("/record {}", id)
 }
 
-/// The single global SYSTEM task shared by every password / standard-mode record.
+/// This installation's global SYSTEM task shared by every password / standard-mode record.
 pub fn register_global_game_task() -> Result<(), String> {
     let runtime = store::runtime_root();
     let exe = runtime.join(LAUNCHER_EXE);
+    let task = store::global_game_task();
     let base = tscom::TaskSpec {
-        name: GLOBAL_GAME_TASK.to_string(),
+        name: task.clone(),
         exe: util::display_path(&exe),
         args: game_task_args().to_string(),
         workdir: util::display_path(&runtime),
         user_id: "SYSTEM".to_string(),
         logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
         password: None,
-        description: "ElevatorManager global SYSTEM launcher (all password/standard records)"
+        description: "ElevatorManager global SYSTEM launcher (password/standard records of this installation)"
             .to_string(),
         exec_time_limit: "PT5M".to_string(),
         parallel: true,
@@ -511,31 +512,46 @@ pub fn register_global_game_task() -> Result<(), String> {
             Err(e) => last_err = e,
         }
     }
-    Err(format!("注册全局启动任务 ({}): {}", GLOBAL_GAME_TASK, last_err))
+    Err(format!("注册全局启动任务 ({}): {}", task, last_err))
 }
 
 /// Lock the global SYSTEM task: full control for SYSTEM/Administrators, run-only for
 /// Authenticated Users (the per-record launch key authenticates every request).
 pub fn lock_global_game_task_acl() -> Result<(), String> {
-    lock_task_acl(GLOBAL_GAME_TASK, &[AUTHENTICATED_USERS_SID.to_string()])
+    lock_task_acl(
+        &store::global_game_task(),
+        &[AUTHENTICATED_USERS_SID.to_string()],
+    )
 }
 
-/// Delete the global SYSTEM task once no password/standard record references it anymore.
-pub fn remove_global_game_task_if_unused(store: &Store, except_id: &str) -> Result<(), String> {
-    let used = store
-        .records
-        .iter()
-        .any(|r| r.id != except_id && !r.interactive());
-    if used {
-        return Ok(());
+/// Startup guard: create this installation's global SYSTEM task when it does not exist yet.
+/// An existing task is left untouched; health checks and explicit repair report mismatches.
+pub fn ensure_global_game_task() -> Result<bool, String> {
+    let task = store::global_game_task();
+    if tscom::task_exists(&task)? {
+        return Ok(false);
     }
-    if tscom::task_exists(GLOBAL_GAME_TASK)? {
-        tscom::delete_task(GLOBAL_GAME_TASK)?;
-        if tscom::task_exists(GLOBAL_GAME_TASK)? {
-            return Err(format!("任务 {} 仍然存在", GLOBAL_GAME_TASK));
-        }
+    register_global_game_task()?;
+    lock_global_game_task_acl()?;
+    Ok(true)
+}
+
+/// Explicitly delete this installation's global SYSTEM task (home page button). The task is
+/// independent of records: deleting it never touches records, accounts or key files, and
+/// deleting records never deletes the task.
+pub fn clear_global_game_task() -> Result<String, String> {
+    let task = store::global_game_task();
+    if !tscom::task_exists(&task)? {
+        return Ok(format!("全局 SYSTEM 启动任务 {} 不存在", task));
     }
-    Ok(())
+    tscom::delete_task(&task)?;
+    if tscom::task_exists(&task)? {
+        return Err(format!("任务 {} 仍然存在", task));
+    }
+    Ok(format!(
+        "已删除全局 SYSTEM 启动任务 {}（记录、账户与启动凭证未改动）",
+        task
+    ))
 }
 
 pub fn register_helper_task(record: &Record, password: &str) -> Result<(), String> {
@@ -824,11 +840,10 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
     let lnk_path = desktop.join(desktop_shortcut_name(&rel_clean));
     let lnk_s = util::display_path(&lnk_path);
     let trigger_s = util::display_path(&trigger);
-    // Arguments stay a single quoted relative target. The root that target is relative to
-    // is the record folder `records\<记录名>`, supplied as the shortcut's working directory
-    // ("起始位置"); SessionTrigger validates that directory is a real record folder.
-    let workdir = util::display_path(&record.target_dir());
-    let args = format!("\"{}\"", rel_clean);
+    let workdir = util::display_path(&runtime);
+    // Single argument "<record name>\<relative target>": the root segment names the record
+    // directly (no `records\` prefix), and the remainder is relative to that record folder.
+    let args = format!("\"{}\\{}\"", record.name, rel_clean);
     com::create_shortcut(&com::ShortcutSpec {
         lnk_path: &lnk_s,
         target: &trigger_s,

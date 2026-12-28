@@ -12,7 +12,9 @@
 //!           keys\<name>.key           per-record launch capability (readable only by the
 //!                                     record's allowed users + admin/SYSTEM)
 //!
-//! One global SYSTEM task (`Elevate-Game`) serves every password / standard-mode record;
+//! One global SYSTEM task per installation (`Elevate-Game-<16 hex>`, derived from the
+//! program directory) serves every password / standard-mode record in that installation;
+//! multiple deployments on the same computer therefore keep independent tasks.
 //! password-mode records additionally have their own per-record token-host task, and
 //! interactive records keep their own per-user task.
 use serde::{Deserialize, Serialize};
@@ -20,10 +22,32 @@ use std::path::{Path, PathBuf};
 
 pub const STORE_FILE: &str = "records.json";
 pub const KEY_DIR: &str = "keys";
-/// One global SYSTEM task shared by all password / standard-mode records (parallel allowed).
-pub const GLOBAL_GAME_TASK: &str = "Elevate-Game";
+/// Prefix of the one global SYSTEM task shared by all password / standard-mode records
+/// of a single installation. The full name adds a stable hash of the program directory so
+/// multiple installations on one computer never overwrite or delete each other's task.
+pub const GLOBAL_GAME_TASK_PREFIX: &str = "Elevate-Game";
 pub const AUTHENTICATED_USERS_SID: &str = "S-1-5-11";
 pub const STORE_FORMAT: u32 = 3;
+
+/// Stable per-installation global SYSTEM task name (`Elevate-Game-<16 hex>`).
+pub fn global_game_task_for(install: &Path) -> String {
+    // FNV-1a 64 over the lowercased program directory; deterministic and dependency-free so
+    // the manager and the runtime always derive the same name. Windows paths are
+    // case-insensitive, so normalize the case before hashing.
+    let normalized = install.to_string_lossy().to_lowercase();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in normalized.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{}-{:016x}", GLOBAL_GAME_TASK_PREFIX, hash)
+}
+
+/// True for a task name produced by `global_game_task_for`.
+pub fn is_global_game_task(name: &str) -> bool {
+    name.strip_prefix("Elevate-Game-")
+        .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 pub const MODE_PASSWORD: &str = "password";
 pub const MODE_INTERACTIVE: &str = "interactive";
@@ -158,7 +182,7 @@ impl RecordEntry {
         if self.is_password() {
             if self.admin_account.is_empty()
                 || self.helper_task.is_empty()
-                || !self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+                || !is_global_game_task(&self.game_task)
             {
                 return Err(format!("记录 {} 的存储密码模式配置不完整", self.name));
             }
@@ -171,7 +195,7 @@ impl RecordEntry {
         } else if self.is_standard() {
             if !self.admin_account.is_empty()
                 || !self.helper_task.is_empty()
-                || !self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+                || !is_global_game_task(&self.game_task)
             {
                 return Err(format!("记录 {} 的标准用户模式配置不完整", self.name));
             }
@@ -185,7 +209,7 @@ impl RecordEntry {
             if self.admin_account.is_empty()
                 || !self.helper_task.is_empty()
                 || self.game_task.is_empty()
-                || self.game_task.eq_ignore_ascii_case(GLOBAL_GAME_TASK)
+                || is_global_game_task(&self.game_task)
             {
                 return Err(format!("记录 {} 的免打扰模式配置不完整", self.name));
             }
@@ -257,10 +281,10 @@ mod tests {
           "records": [
             {"id":"r100","name":"测试 A","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
              "allowed_users":["u1"],"allowed_sids":["S-1-5-21-1-1002"],
-             "helper_task":"Elevate-r100-Helper","game_task":"Elevate-Game","mode":"password",
+             "helper_task":"Elevate-r100-Helper","game_task":"Elevate-Game-0123456789abcdef","mode":"password",
              "launch_key":"0123456789abcdef0123456789abcdef"},
             {"id":"r101","name":"标准","allowed_users":["u2"],"allowed_sids":["S-1-5-21-1-1003"],
-             "game_task":"Elevate-Game","mode":"standard",
+             "game_task":"Elevate-Game-fedcba9876543210","mode":"standard",
              "launch_key":"fedcba9876543210fedcba9876543210"},
             {"id":"r102","name":"免打扰","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
              "allowed_users":["adm"],"allowed_sids":["S-1-5-21-1-1001"],
@@ -289,5 +313,16 @@ mod tests {
         let mut bad = store.records[2].clone();
         bad.mode = "standard".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn global_task_name_is_per_installation() {
+        let a = global_game_task_for(Path::new(r"D:\App\One"));
+        let b = global_game_task_for(Path::new(r"D:\App\Two"));
+        assert!(is_global_game_task(&a) && is_global_game_task(&b));
+        assert_ne!(a, b);
+        assert_eq!(a, global_game_task_for(Path::new(r"d:\app\one")));
+        assert!(!is_global_game_task("Elevate-Game"));
+        assert!(!is_global_game_task(&format!("{a}x")));
     }
 }

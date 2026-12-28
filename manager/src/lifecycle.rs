@@ -103,12 +103,6 @@ fn move_key_file(from_name: &str, to_name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn global_task_used_except(store: &Store, except_id: &str) -> bool {
-    store
-        .records
-        .iter()
-        .any(|r| r.id != except_id && !r.interactive())
-}
 fn remove_tasks(
     names: &[&str],
     exists: impl Fn(&str) -> Result<bool, String>,
@@ -191,7 +185,7 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
     let game_task = if interactive {
         local_game_task
     } else {
-        session_launcher::record::GLOBAL_GAME_TASK.to_string()
+        store::global_game_task()
     };
     let helper_task = if interactive || standard {
         String::new()
@@ -289,7 +283,6 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
     let mut created = false;
     let mut deployed = false;
     let mut key_written = false;
-    let mut global_touched = false;
     let mut undo = login_policy::Undo::default();
     let result = (|| -> Result<Record, String> {
         let password = if is_new {
@@ -324,7 +317,6 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
                 registered.push(record.helper_task.clone());
                 lock_task_acl(&record.helper_task, &[])?;
             }
-            global_touched = true;
             register_global_game_task()?;
             lock_global_game_task_acl()?;
         }
@@ -343,9 +335,6 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
             let cleanup = (|| -> Result<(), String> {
                 let names: Vec<&str> = registered.iter().map(String::as_str).collect();
                 remove_tasks(&names, tscom::task_exists, tscom::delete_task)?;
-                if global_touched && !global_task_used_except(store, &record.id) {
-                    remove_global_game_task_if_unused(store, &record.id)?;
-                }
                 if deployed {
                     accounts::remove_dir_tree_no_follow(&record.record_dir())?;
                 }
@@ -676,7 +665,7 @@ pub fn maintain(
                 return Err(format!("{} 已不存在，请重新执行全面修复", name));
             }
         }
-        if !rec.interactive() && !tscom::task_exists(session_launcher::record::GLOBAL_GAME_TASK)? {
+        if !rec.interactive() && !tscom::task_exists(&store::global_game_task())? {
             return Err("全局启动任务已不存在，请重新执行全面修复".into());
         }
     }
@@ -810,9 +799,6 @@ pub fn delete_record(
         tscom::task_exists,
         tscom::delete_task,
     )?;
-    if !rec.interactive() {
-        remove_global_game_task_if_unused(store, &rec.id)?;
-    }
     if !rec.interactive() && !standard && refs == 0 && !rec.admin_sid.is_empty() {
         desktop_remove_sid_ace(&rec.admin_sid)?;
     }

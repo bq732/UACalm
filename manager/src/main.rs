@@ -256,6 +256,7 @@ enum Confirm {
     Restore,
     Desktop(Option<String>),
     ClearLogs(String),
+    ClearGlobalTask,
 }
 
 struct App {
@@ -339,6 +340,18 @@ impl App {
             Ok(store) => {
                 self.store = store;
                 self.local_users = ops::list_local_users();
+                match ops::ensure_global_game_task() {
+                    Ok(true) => self.notify(&format!(
+                        "已自动创建全局 SYSTEM 启动任务 {}。",
+                        store::global_game_task()
+                    )),
+                    Ok(false) => {}
+                    Err(e) => self.warn(&format!(
+                        "自动创建全局 SYSTEM 启动任务 {} 失败：{}",
+                        store::global_game_task(),
+                        e
+                    )),
+                }
             }
             Err(e) => {
                 self.env_error = e;
@@ -430,6 +443,11 @@ impl App {
                     if let Some(i)=self.store.find(id){ui.strong(&self.store.records[i].name);}else{allow=false;}
                     ui.label("清除共用运行目录中的启动日志及轮转副本（所有记录共用同一份日志）。此操作不可撤销。");
                 }
+                Confirm::ClearGlobalTask=>{
+                    ui.strong(store::global_game_task());
+                    ui.label("删除所有存储密码 / 标准用户提权记录共用的 SYSTEM 计划任务。该任务独立于记录：删除记录不会删除它，删除它也不会改动任何记录、账户或启动凭证。");
+                    ui.colored_label(pal.red,"删除后，现有相关记录在下次启动管理端（会自动重建）或执行“全面修复”前将无法启动。");
+                }
             }
             });
             ui.separator();
@@ -482,6 +500,7 @@ impl App {
                     identity::admin(r)?;
                     ops::desktop_remove_sid_ace(&r.admin_sid)
                 }
+                Confirm::ClearGlobalTask => ops::clear_global_game_task(),
                 Confirm::ClearLogs(_) => {
                     ops::check_layout()?;
                     let runtime = store::runtime_root();
@@ -815,6 +834,19 @@ impl App {
                             self.confirm = Some(Confirm::Desktop(None));
                         }
                     });
+                    ui.add_space(4.);
+                    surface(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui|{
+                            ui.strong("全局 SYSTEM 启动任务（本实例）");
+                            ui.colored_label(pal.mute, store::global_game_task());
+                        });
+                        muted(ui, "本实例所有存储密码 / 标准用户提权记录共用这一条任务；任务名含程序目录哈希，不同实例互不影响且并行运行。它独立于记录：删除记录不会删除它；软件启动时若不存在会自动创建。");
+                        ui.add_space(4.);
+                        if ui.button(RichText::new("删除全局 SYSTEM 启动任务…").color(pal.red)).clicked() {
+                            self.confirm = Some(Confirm::ClearGlobalTask);
+                        }
+                    });
                 });}
             });
         self.confirmation(&ctx);
@@ -848,10 +880,10 @@ impl App {
                         if rec.interactive() {
                             ui.label(format!("  • 免打扰计划任务 ({})", rec.game_task));
                         } else if rec.standard() {
-                            ui.label("  • 标准用户提权模式不单独建任务；全局启动任务仅在无其它相关记录时移除");
+                            ui.label("  • 标准用户提权模式不单独建任务；全局启动任务与记录无关，不会被删除");
                         } else {
                             ui.label(format!(
-                                "  • 凭据任务 ({})；全局启动任务仅在无其它相关记录时移除",
+                                "  • 凭据任务 ({})；全局启动任务与记录无关，不会被删除",
                                 rec.helper_task
                             ));
                             ui.label("  • 桌面 winsta0/default 上该账户的 ACE（若无其它记录引用）");

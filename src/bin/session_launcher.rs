@@ -1564,7 +1564,7 @@ fn print_usage(system: bool) {
     );
     out.push_str("    command-line options.\n");
     out.push_str("  * $(Arg0) payload: \"<record name>|<launch key>|<relative target>|<expanded exe>|<expanded workdir or empty>\".\n");
-    out.push_str("    SessionTrigger.exe <relative target> (started in records\\<record name>) passes it via IRegisteredTask::Run;\n");
+    out.push_str("    SessionTrigger.exe \"<record name>\\<relative target>\" passes it via IRegisteredTask::Run;\n");
     out.push_str(
         "    Task Scheduler substitutes it for $(Arg0), so it arrives directly on this line.\n",
     );

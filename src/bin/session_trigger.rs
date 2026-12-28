@@ -1,20 +1,19 @@
 #![windows_subsystem = "windows"]
 //! SessionTrigger.exe — shared general trigger for the standard user.
 //!
-//! Usage (working directory / shortcut "start in" = `<program dir>\records\<记录名>`):
-//!   SessionTrigger.exe <relative target under records\<记录名>>
-//!   SessionTrigger.exe 原神.lnk
-//!   SessionTrigger.exe 工具\notepad.exe
+//! Usage:
+//!   SessionTrigger.exe <记录名>\<relative target under records\<记录名>>
+//!   SessionTrigger.exe 原神\原神.lnk
+//!   SessionTrigger.exe 原神\工具\notepad.exe
+//!   SessionTrigger.exe 原神                  (lists that record's targets)
 //!
-//! One shared executable in `<program dir>\runtime`. The record is selected by the base
-//! directory the relative target is rooted at: the triggering process must start inside
-//! exactly one real, admin-only record folder `<program dir>\records\<记录名>`. Desktop
-//! shortcuts created by the manager set their working directory to that folder and pass
-//! only the quoted relative target as the sole argument.
+//! One shared executable in `<program dir>\runtime`. The single argument is a relative
+//! path whose root segment is the record name directly (no `records\` prefix); the
+//! remainder is relative to `<program dir>\records\<记录名>\`. Desktop shortcuts created by
+//! the manager use `<记录名>\<相对路径>` with working directory `runtime\`.
 //!
 //! What it does (no elevation, no password, writes NO files anywhere):
-//!   1. verifies the shared runtime layout and that its current directory is a real
-//!      record folder (`records\<记录名>`), then reads that record's key file
+//!   1. verifies the shared runtime layout and reads the record's key file
 //!      `runtime\keys\<记录名>.key` (admin-only writable; readable only by its allowed users);
 //!   2. validates the target as a plain *relative* path whose resolved `.exe` / `.lnk` stays
 //!      inside `records\<记录名>\` (deep ACL checks);
@@ -25,10 +24,9 @@
 //!      request to SessionLauncher, which re-validates everything against the private
 //!      `records.json`.
 //!
-//! No argument lists the current record's available targets; `/?` shows the usage.
+//! `/?` shows the usage; a bare record name lists that record's available targets.
 
 use std::io::Write;
-use std::path::Path;
 
 use session_launcher::com;
 use session_launcher::record::name_error;
@@ -53,14 +51,16 @@ fn fail(code: i32, text: &str) -> ! {
 }
 
 fn usage_text() -> String {
-    "用法: SessionTrigger.exe <相对于记录目录的路径>\n例如（当前目录 / 快捷方式起始位置为 records\\原神）:\n  SessionTrigger.exe 原神.lnk\n  SessionTrigger.exe 工具\\notepad.exe\n\n记录目录是当前工作目录（快捷方式的起始位置）必须指向的根路径，即 records\\<记录名>；无参数可列出该记录当前可用目标。".to_string()
+    "用法: SessionTrigger.exe <记录名>\\<相对于记录目录的路径>\n例如:\n  SessionTrigger.exe 原神\\原神.lnk\n  SessionTrigger.exe 原神\\工具\\notepad.exe\n\n根路径直接写记录名（不需要 records\\ 前缀）；只填记录名可列出该记录当前可用目标。".to_string()
 }
 
-fn list_text(name: &str, dir: &Path) -> Result<String, String> {
+fn list_text(name: &str) -> Result<String, String> {
     if let Some(reason) = name_error(name) {
         return Err(reason.into());
     }
-    let targets = list_targets_in(dir);
+    let install = runtime_install_root()?;
+    let dir = record_target_dir(&install, name)?;
+    let targets = list_targets_in(&dir);
     let mut s = format!("记录「{}」当前可用目标:\n", name);
     if targets.is_empty() {
         s.push_str("  (记录目录中目前没有 .exe / .lnk)");
@@ -80,6 +80,12 @@ fn main() {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
 
+    if args.is_empty() {
+        let text = usage_text();
+        let _ = writeln!(std::io::stdout(), "{}", text);
+        show_box(&text, false);
+        std::process::exit(2);
+    }
     if args.len() == 1
         && (args[0].eq_ignore_ascii_case("/?")
             || args[0].eq_ignore_ascii_case("-h")
@@ -89,23 +95,14 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "{}", text);
         return;
     }
-    if args.len() > 1 {
+    if args.len() != 1 {
         fail(2, &format!("参数数量不正确。\n\n{}", usage_text()));
     }
 
-    // The base directory (shortcut "start in") selects the record: it must be exactly
-    // `<program dir>\records\<记录名>`.
-    let (install, name, target_dir) = match record_from_current_dir() {
-        Ok(v) => v,
-        Err(e) => fail(
-            2,
-            &format!("无法确定当前记录: {}\n\n{}", e, usage_text()),
-        ),
-    };
-
-    if args.is_empty() {
-        // In a record folder, no argument lists the record's available targets.
-        let text = match list_text(&name, &target_dir) {
+    let arg = args[0].trim();
+    // Bare record name: list that record's available targets.
+    if !arg.contains(['\\', '/']) {
+        let text = match list_text(arg) {
             Ok(t) => t,
             Err(e) => format!("无法读取记录: {}\n\n{}", e, usage_text()),
         };
@@ -113,10 +110,16 @@ fn main() {
         show_box(&text, false);
         std::process::exit(2);
     }
-    let rel_in = args[0].clone();
+    let (name, rel_in) = match split_record_target(arg) {
+        Ok(v) => v,
+        Err(e) => fail(2, &format!("目标参数无效: {}\n\n{}", e, usage_text())),
+    };
+    if let Some(reason) = name_error(&name) {
+        fail(2, &format!("记录名无效: {}\n\n{}", reason, usage_text()));
+    }
 
     // Shared-layout gate + per-record capability key/task (readable only by allowed users).
-    let (key_install, keyfile) = match read_key_file(&name) {
+    let (install, keyfile) = match read_key_file(&name) {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "ERROR: {}", e);
@@ -124,11 +127,12 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if key_install != install {
-        fail(2, "运行目录与记录目录不一致");
-    }
 
     // Validate locally first; SessionLauncher applies the same checks again on the payload.
+    let target_dir = match record_target_dir(&install, &name) {
+        Ok(d) => d,
+        Err(e) => fail(3, &format!("目标无效: {}\n\n{}", e, usage_text())),
+    };
     let (target_path, rel) = match resolve_target_in(&target_dir, &rel_in) {
         Ok(v) => v,
         Err(e) => fail(3, &format!("目标无效: {}\n\n{}", e, usage_text())),

@@ -200,6 +200,7 @@ impl Confirm {
             Self::Desktop(Some(_)) => "清理本账户桌面权限",
             Self::Desktop(None) => "清理历史桌面权限",
             Self::ClearLogs(_) => "清理运行日志",
+            Self::ClearGlobalTask => "删除全局 SYSTEM 启动任务",
         }
     }
 }

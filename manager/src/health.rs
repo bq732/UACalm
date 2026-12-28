@@ -2,6 +2,7 @@ use super::*;
 // A failed query must never be interpreted as a missing or outdated definition.
 fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String> {
     let runtime = store::runtime_root();
+    let global_task = store::global_game_task();
     let (name, exe, args, logon, expected): (&str, &str, String, i32, &str) = if helper {
         (
             rec.helper_task.as_str(),
@@ -20,7 +21,7 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
         )
     } else {
         (
-            session_launcher::record::GLOBAL_GAME_TASK,
+            global_task.as_str(),
             LAUNCHER_EXE,
             game_task_args().to_string(),
             tscom::TASK_LOGON_SERVICE_ACCOUNT,
