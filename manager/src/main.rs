@@ -59,9 +59,6 @@ const OVERVIEW_CARDS: [(&str, &str, &str, &str, bool, u8); 2] = [
     ),
 ];
 
-const DPAPI_WARNING: &str =
-    "注意：自动提权模式下，当前登录用户为管理员时直接使用其现有完整令牌（无损提权，DPAPI 正常）；非管理员登录时使用一次性 S4U 令牌，DPAPI 解密等会受限。";
-
 fn main() {
     // Require elevation: relaunch via UAC when started as a filtered token.
     if !session_launcher::util::current_elevated() {
@@ -829,11 +826,6 @@ impl App {
                             });
                         }
                     });
-                    ui.add_space(2.);
-                    ui.add(
-                        egui::Label::new(RichText::new(DPAPI_WARNING).color(pal.red).size(13.))
-                            .wrap(),
-                    );
                     ui.add_space(4.);
                     surface(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1007,15 +999,13 @@ impl App {
                         if tab(ui,"自动提权",form.standard){form.standard=true;}
                     });
                     muted(ui,if form.standard{"名单内的用户触发后以本人身份提权：当前登录用户为管理员时直接使用其现有完整令牌；非管理员时使用一次性 S4U 管理员令牌。不建账户、不存密码，无需新建任务（共用本实例的全局 SYSTEM 任务）。"}else{"按授权名单启动，凭据由 Windows 任务计划程序保存；新建记录时创建 1 条凭据任务，并共用本实例的全局 SYSTEM 任务。"});
-                    if form.standard {
-                        ui.colored_label(palette(ui).red, DPAPI_WARNING);
-                    }});
+                });
                 ui.separator();
                 field(ui,"管理员账户",|ui|{if form.standard {
                         form.existing_pw.zeroize();
                         form.policy=Default::default();
                         ui.label("不需要管理员账户");
-                        muted(ui,"运行时按名单内当前登录用户提权：管理员直接使用其现有完整令牌（无损提权，DPAPI 正常）；标准用户做一次 S4U 登录并把 Administrators 与登录 SID 加入该令牌（DPAPI 受限）。不创建账户、不改密码、不改账户组。请在下方“可提权用户”中填写本机账户（管理员或标准用户均可）。");
+                        muted(ui,"运行时按名单内当前登录用户提权：管理员直接使用其现有完整令牌；标准用户做一次 S4U 登录并把 Administrators 与登录 SID 加入该令牌。不创建账户、不改密码、不改账户组。请在下方“可提权用户”中填写本机账户（管理员或标准用户均可）。");
                     } else {
                         ui.horizontal_wrapped(|ui| {
                             ui.radio_value(&mut form.create_new_admin, true, "新建专用账户");
@@ -1171,9 +1161,6 @@ impl App {
             })
             .color(pal.mute),
         );
-        if rec.standard() {
-            ui.colored_label(pal.red, DPAPI_WARNING);
-        }
         if !rec.pending.is_empty() {
             let message = if rec.rotation_resume().is_some() {
                 "密码轮换尚未完成，凭据可能不同步。请在「维护」中重新确认轮换，再继续之前的操作。"
@@ -1235,7 +1222,7 @@ impl App {
                 field(ui,"管理员账户",|ui|{
                     if rec.standard() {
                         ui.label("不需要管理员账户");
-                        muted(ui,"按名单内当前登录用户提权：管理员直接使用其现有完整令牌（无损提权，DPAPI 正常）；标准用户由 SYSTEM 启动器做一次 S4U 登录并把 Administrators 与登录 SID 加入该令牌（DPAPI 受限）。不创建账户、不修改密码或账户组。");
+                        muted(ui,"按名单内当前登录用户提权：管理员直接使用其现有完整令牌；标准用户由 SYSTEM 启动器做一次 S4U 登录并把 Administrators 与登录 SID 加入该令牌。不创建账户、不修改密码或账户组。");
                         return;
                     }
                     ui.label(&rec.admin_account);

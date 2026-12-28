@@ -177,7 +177,7 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     if record.standard() {
         push(
             true,
-            "自动提权模式：管理员登录时使用其现有完整令牌（DPAPI 正常）；标准用户使用一次性 S4U 管理员令牌（DPAPI 受限）".into(),
+            "自动提权模式：管理员登录时使用其现有完整令牌；标准用户使用一次性 S4U 管理员令牌".into(),
         );
         let sids = identity::users(&record.allowed_users);
         match sids {
