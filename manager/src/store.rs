@@ -138,9 +138,40 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn from_value(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+// A malformed display preference must never prevent loading valid task records.
+fn read_theme<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThemeMode, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value
+        .as_str()
+        .and_then(ThemeMode::from_value)
+        .unwrap_or_default())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Store {
     pub version: u32,
+    #[serde(default, deserialize_with = "read_theme")]
+    pub theme: ThemeMode,
     pub records: Vec<Record>,
     #[serde(skip)]
     pub loaded: Option<String>,
@@ -153,6 +184,7 @@ impl Default for Store {
     fn default() -> Self {
         Store {
             version: FORMAT,
+            theme: ThemeMode::Auto,
             records: Vec::new(),
             loaded: None,
         }
@@ -189,6 +221,31 @@ impl Store {
 
     pub fn check_unchanged(&self) -> Result<(), String> {
         self.check_unchanged_at(&store_path())
+    }
+
+    /// Update only the top-level preference. Preserve unfamiliar record fields and
+    /// the last recovery snapshot, even while a record has a pending operation.
+    pub fn save_theme(&mut self, mode: ThemeMode) -> Result<(), String> {
+        if self.theme == mode {
+            return Ok(());
+        }
+        self.validate()?;
+        let mut json: serde_json::Value = match self.loaded.as_deref() {
+            Some(text) => serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+                .map_err(err)?,
+            None => serde_json::to_value(&*self).map_err(err)?,
+        };
+        json["theme"] = serde_json::to_value(mode).map_err(err)?;
+        let new = serde_json::to_string_pretty(&json).map_err(err)?;
+        let path = store_path();
+        write_atomic_prepared(&path, new.as_bytes(), |tmp| {
+            // This file contains launch keys. Make it private while it is still empty.
+            ensure_private_file(tmp)?;
+            self.check_unchanged_at(&path)
+        })?;
+        self.theme = mode;
+        self.loaded = Some(new);
+        Ok(())
     }
 
     fn check_unchanged_at(&self, path: &Path) -> Result<(), String> {
@@ -458,6 +515,13 @@ fn parse(text: String) -> Result<Store, String> {
 }
 
 pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_prepared(p, bytes, |_| Ok(()))
+}
+fn write_atomic_prepared(
+    p: &Path,
+    bytes: &[u8],
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     guard_path(p)?;
     let tmp = p.with_extension(format!("tmp-{}-{}", std::process::id(), now_unix()));
     let mut f = fs::OpenOptions::new()
@@ -465,12 +529,16 @@ pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
         .write(true)
         .open(&tmp)
         .map_err(err)?;
-    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    let result = prepare(&tmp)
+        .and_then(|_| f.write_all(bytes).map_err(err))
+        .and_then(|_| f.sync_all().map_err(err));
     drop(f);
-    result.and_then(|_| fs::rename(&tmp, p)).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("保存 {} 失败：{}", p.display(), e)
-    })
+    result
+        .and_then(|_| fs::rename(&tmp, p).map_err(err))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("保存 {} 失败：{}", p.display(), e)
+        })
 }
 fn commit(p: &Path, s: &mut Store) -> Result<(), String> {
     s.check_unchanged_at(p)?;
@@ -485,30 +553,6 @@ fn commit(p: &Path, s: &mut Store) -> Result<(), String> {
     write_atomic(p, new.as_bytes())?;
     s.loaded = Some(new);
     Ok(())
-}
-
-/// Non-sensitive UI preferences stored next to the manager executable
-/// (`<program dir>\settings.json`). Missing/invalid values fall back to Auto.
-const SETTINGS_FILE: &str = "settings.json";
-pub fn settings_path() -> PathBuf {
-    root().join(SETTINGS_FILE)
-}
-pub fn load_theme_setting() -> Option<String> {
-    let path = settings_path();
-    let Ok(Some(text)) = read_primary(&path) else {
-        return None;
-    };
-    let json: serde_json::Value =
-        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
-    json.get("theme").and_then(|v| v.as_str()).map(str::to_owned)
-}
-pub fn save_theme_setting(value: &str) -> Result<(), String> {
-    let path = settings_path();
-    guard_path(&path)?;
-    let body = serde_json::to_string_pretty(&serde_json::json!({ "theme": value }))
-        .map_err(err)?;
-    write_atomic(&path, format!("{body}\n").as_bytes())?;
-    ensure_private_file(&path)
 }
 
 pub fn backup() -> Result<Store, String> {

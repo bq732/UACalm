@@ -11,7 +11,7 @@
 //!
 //! Started by the global SYSTEM scheduled task (all password / automatic-elevation records
 //! share it, parallel runs allowed), whose action arguments end with `"$(Arg0)"`:
-//!   SessionLauncher.exe /admin /task /debug "$(Arg0)"
+//!   SessionLauncher.exe /admin /task "$(Arg0)"
 //!
 //! SessionTrigger.exe (allowed user) calls `IRegisteredTask::Run(<payload>)`; Task
 //! Scheduler substitutes it for `$(Arg0)`, so the target is passed directly in the command
@@ -37,10 +37,11 @@
 //!     %VAR% template match);
 //!   * no SYSTEM / /creds launches; `/user` is not accepted.
 //!
-//! Flow: SYSTEM task -> (relaunch self into active session) -> trigger helper task ->
+//! Password mode: SYSTEM task -> (relaunch self into active session) -> trigger helper task ->
 //! duplicate LauncherHelper's elevated token -> LoadUserProfile -> impersonate winlogon and
 //! add the account's ACE to winsta0 + default desktop -> SetTokenInformation(TokenSessionId)
 //! -> CreateEnvironmentBlock -> CreateProcessAsUser on the validated program.
+//! Automatic mode uses an allowed active session without a helper task.
 
 use std::ffi::{c_void, OsString};
 use std::io::Write;
@@ -266,9 +267,8 @@ fn inspect_helper(pid: u32) -> Result<HelperToken, String> {
         if hp.is_null() {
             return Err(format!("OpenProcess failed: {}", last_error_string()));
         }
-        // Defence in depth: only the LauncherHelper.exe installed next to this executable
-        // (this record's directory) may act as the token host — a same-named executable
-        // elsewhere is ignored, so records can never grab each other's helper token.
+        // All password records share the helper installed next to this executable.
+        // Ignore other installations. The caller also checks the account name.
         let image = process_image_path(hp).unwrap_or_default();
         let rdir = std::fs::canonicalize(exe_dir()).unwrap_or_else(|_| exe_dir());
         let expected = format!("{}\\{}", display_path(&rdir), HELPER_NAME);
@@ -329,7 +329,7 @@ fn wait_for_helper(filter: Option<&str>, timeout: Duration) -> Option<Helper> {
                             if !skipped.contains(&p.pid) {
                                 skipped.push(p.pid);
                                 log(&format!(
-                                    "Skipping LauncherHelper.exe pid={}: account '{}' does not match record.ini admin_account '{}'",
+                                    "Skipping LauncherHelper.exe pid={}: account '{}' does not match records.json admin_account '{}'",
                                     p.pid, ht.account, f
                                 ));
                             }
@@ -371,6 +371,7 @@ fn launch_elevated(
     helper_task: &str,
     session: u32,
 ) -> Result<u32, String> {
+    let workdir_wide = to_wide(spec.effective_workdir()?);
     log(&format!("Target session: {}", session));
 
     // Trigger the helper task on demand (it has no trigger). The helper lives only ~3 s,
@@ -521,13 +522,7 @@ fn launch_elevated(
     // Everything CreateProcess may read must outlive the call.
     let app_wide: Vec<u16> = to_wide(&spec.exe);
     let mut cmdline_wide: Vec<u16> = spec.cmdline.clone();
-    let workdir_wide: Vec<u16> = spec.workdir.as_deref().map(to_wide).unwrap_or_default();
     let flags: u32 = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE;
-    let workdir_ptr: LPCWSTR = if workdir_wide.is_empty() {
-        std::ptr::null()
-    } else {
-        workdir_wide.as_ptr()
-    };
     log(&format!("Launching program: {}", spec.exe));
 
     // Lock the program file before the final path/ACL re-check and keep the guard open
@@ -558,7 +553,7 @@ fn launch_elevated(
             0,
             flags,
             env,
-            workdir_ptr,
+            workdir_wide.as_ptr(),
             &si,
             &mut pi,
         )
@@ -1386,6 +1381,7 @@ fn primary_for_session(token: HANDLE, session: u32) -> Result<HANDLE, String> {
 }
 
 fn launch_standard(spec: &LaunchSpec, session: &mut StandardSession) -> Result<u32, String> {
+    let workdir_wide = to_wide(spec.effective_workdir()?);
     // Administrators with an active logon get their real elevated token (DPAPI-capable,
     // normal credentials/profile); standard users fall back to a one-off S4U admin token.
     let (full, strategy) = match session.admin_token.take() {
@@ -1435,12 +1431,6 @@ fn launch_standard(spec: &LaunchSpec, session: &mut StandardSession) -> Result<u
     si.lpDesktop = desktop.as_ptr() as LPWSTR;
     let app_wide = to_wide(&spec.exe);
     let mut cmdline_wide = spec.cmdline.clone();
-    let workdir_wide = spec.workdir.as_deref().map(to_wide).unwrap_or_default();
-    let workdir_ptr: LPCWSTR = if workdir_wide.is_empty() {
-        std::ptr::null()
-    } else {
-        workdir_wide.as_ptr()
-    };
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     let ok = unsafe {
         CreateProcessAsUserW(
@@ -1452,7 +1442,7 @@ fn launch_standard(spec: &LaunchSpec, session: &mut StandardSession) -> Result<u
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
             env,
-            workdir_ptr,
+            workdir_wide.as_ptr(),
             &si,
             &mut pi,
         )
@@ -1551,6 +1541,7 @@ fn print_usage(system: bool) {
         "  * The first path field must be RELATIVE to records\\<record name>; only existing\n",
     );
     out.push_str("    .exe / .lnk files resolving inside that folder are accepted.\n");
+    out.push_str("    Without a shortcut working directory, the validated EXE's folder is used.\n");
     out.push_str(
         "  * Shortcuts (.lnk) are resolved by this program itself (IShellLinkW). The resolved\n",
     );
@@ -1571,6 +1562,6 @@ fn print_usage(system: bool) {
     out.push_str("    of an allowed user: an administrator's existing elevated token (full or UAC\n");
     out.push_str("    linked token) is used as-is; a standard user gets a one-off S4U admin token.\n\n");
     out.push_str("Options:\n");
-    out.push_str("  /debug            Append the log to session-launcher.log in the runtime directory.\n");
+    out.push_str("  /debug            Include extra events in the shared session-launcher.log.\n");
     let _ = write!(std::io::stdout(), "{}", out);
 }

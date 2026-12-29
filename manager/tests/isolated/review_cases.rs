@@ -1,4 +1,4 @@
-// Recovery, ownership and deletion regressions. All system calls are test doubles.
+// Recovery, ownership and deletion regressions. Account, ACL and task operations are simulated.
 #[cfg(test)]
 mod review_cases {
     use super::*;
@@ -155,9 +155,6 @@ mod review_cases {
         assert!(maintain(&mut s, 0, Maintenance::Repair, "").is_err());
         db(|m| {
             m.accounts.insert("one".into(), "S-1-5-21-999".into());
-            // Only the stale entry is present on the partially updated task.
-            m.tasks
-                .insert(rec.game_task.clone(), vec![rec.allowed_sids[0].clone()]);
         });
         reset();
         let u = update(&["two"]);
@@ -176,20 +173,24 @@ mod review_cases {
         u.name = rec.name.clone();
         u.policy = Some(network_change(&rec.admin_account));
         assert!(update_record(&mut s, 0, u).is_err());
-        assert!(!touched("revoke") && !touched("policy") && !touched("acl"));
+        assert!(!touched("write-key") && !touched("policy") && !touched("acl"));
         let revoke = |s: &mut Store| {
             let mut u = update(&["two"]);
             u.name = rec.name.clone();
             update_record(s, 0, u)
         };
-        db(|m| m.fail = Some("revoke"));
+        db(|m| m.fail = Some("write-key"));
         assert!(revoke(&mut s).is_err());
         assert_eq!(
             Store::load().unwrap().records[0].allowed_sids,
             rec.allowed_sids
         );
+        assert_config(&rec);
         revoke(&mut s).unwrap();
-        assert!(grants(&rec).is_empty());
+        assert_eq!(grants(&rec), [rec.allowed_sids[1].clone()]);
+        assert_ne!(s.records[0].launch_key, rec.launch_key);
+        assert_config(&s.records[0]);
+        assert_global_task();
         assert_eq!(s.records[0].allowed_users, ["two"]);
         assert_eq!(s.records[0].pending, "修复");
     }

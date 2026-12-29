@@ -1,6 +1,5 @@
 //! Embeds the three runtime executables (SessionLauncher.exe / LauncherHelper.exe /
-//! SessionTrigger.exe) into ElevatorManager.exe so the manager can release them into each
-//! record directory by itself.
+//! SessionTrigger.exe) into ElevatorManager.exe for deployment to the shared runtime directory.
 //!
 //! Build order: the runtime binaries are a separate package in the same workspace, so they
 //! must exist (and be up to date) in `target\release` BEFORE the manager is compiled:

@@ -93,6 +93,7 @@ impl App {
         }
         self.environment.deferred = false;
         let old = self.selected_record().cloned();
+        self.appearance.apply_saved_mode(latest.theme);
         self.store = latest;
         let selected = self.selected_record().cloned();
         self.policy_cache.clear();
@@ -119,9 +120,13 @@ fn external_updates_keep_page_and_clear_deleted_selection() {
     let mut latest = app.store.clone();
     latest.loaded = Some("v2".into());
     latest.records[0].name = "B".into();
+    latest.theme = store::ThemeMode::Dark;
     app.apply_manifest(latest);
+    assert_eq!(app.appearance.mode(), store::ThemeMode::Dark);
+    assert!(!app.appearance.take_changed());
     assert_eq!(app.edit.as_ref().unwrap().name, "B");
     assert_eq!(app.page, 2);
     app.apply_manifest(Store::default());
+    assert_eq!(app.appearance.mode(), store::ThemeMode::Auto);
     assert!(app.selected.is_none() && app.edit.is_none());
 }

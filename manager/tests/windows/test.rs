@@ -1,7 +1,11 @@
 //! Windows integration tests for library I/O. No tasks, account changes or token operations.
 #![cfg(test)]
 #![forbid(unsafe_code)]
-use session_launcher::{com, record::RecordConfig, util};
+use session_launcher::{
+    com,
+    record::{self, RecordEntry, StoreFile},
+    util,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -27,7 +31,7 @@ impl Drop for Temp {
     fn drop(&mut self) {
         // Remove only known, regular fixture files, never recurse through a supplied path.
         for file in [
-            "test.ini",
+            record::STORE_FILE,
             "示例.lnk",
             "finished.txt",
             "session-launcher.log",
@@ -38,22 +42,34 @@ impl Drop for Temp {
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }
+        let _ = fs::remove_dir(self.0.join("指定 起始位置"));
         let _ = fs::remove_dir(&self.0);
     }
 }
-fn config(mode: &str) -> RecordConfig {
-    RecordConfig {
+fn config(mode: &str) -> RecordEntry {
+    let password = mode == record::MODE_PASSWORD;
+    RecordEntry {
         id: "r123".into(),
         name: "文件 A = 校验".into(),
-        admin_account: "Example".into(),
-        helper_task: if mode == "interactive" {
-            String::new()
-        } else {
-            "sample-helper".into()
-        },
-        game_task: "sample-target".into(),
+        admin_account: if password { "Example" } else { "" }.into(),
+        admin_sid: if password { "S-1-5-21-101" } else { "" }.into(),
+        allowed_users: vec!["Tester".into()],
+        allowed_sids: vec!["S-1-5-21-102".into()],
+        helper_task: if password { "Elevate-r123-Helper" } else { "" }.into(),
+        game_task: record::global_game_task_for(Path::new(r"C:\Fixture")),
         mode: mode.into(),
+        launch_key: "ab".repeat(32),
     }
+}
+fn manifest(entry: &RecordEntry) -> serde_json::Value {
+    serde_json::json!({"version": record::STORE_FORMAT, "records": [entry]})
+}
+fn load_config(path: &Path) -> Result<RecordEntry, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let store = StoreFile::parse(&text)?;
+    let rec = store.by_id("r123").ok_or("missing record")?;
+    rec.validate()?;
+    Ok(rec.clone())
 }
 fn check_marker(path: &Path, marker: &str) {
     let data = fs::read(path).unwrap();
@@ -98,34 +114,62 @@ fn shell_link_unicode_round_trip() {
 #[test]
 fn incomplete_or_unknown_configs_rejected() {
     let tmp = Temp::new("格式");
-    let path = tmp.0.join("test.ini");
-    for mode in ["interactive", "password"] {
-        for field in ["id", "name", "admin_account", "game_task", "helper_task"] {
-            if mode == "interactive" && field == "helper_task" {
-                continue;
+    let path = tmp.0.join(record::STORE_FILE);
+    for mode in [record::MODE_STANDARD, record::MODE_PASSWORD] {
+        let good = manifest(&config(mode));
+        fs::write(&path, good.to_string()).unwrap();
+        assert_eq!(load_config(&path).unwrap().mode, mode);
+        for field in [
+            "id",
+            "name",
+            "mode",
+            "game_task",
+            "launch_key",
+            "allowed_users",
+            "allowed_sids",
+            "admin_account",
+            "helper_task",
+        ] {
+            let mut broken = good.clone();
+            let entry = &mut broken["records"][0];
+            if mode == record::MODE_STANDARD && matches!(field, "admin_account" | "helper_task") {
+                entry[field] = "unexpected".into();
+            } else {
+                entry.as_object_mut().unwrap().remove(field).unwrap();
             }
-            let broken = config(mode)
-                .to_ini()
-                .lines()
-                .filter(|l| !l.starts_with(&format!("{field}=")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(&path, broken).unwrap();
-            assert!(RecordConfig::load(&path).is_err());
+            fs::write(&path, broken.to_string()).unwrap();
+            assert!(load_config(&path).is_err(), "{mode} / {field}");
         }
     }
-    fs::write(&path, config("unknown").to_ini()).unwrap();
-    assert!(RecordConfig::load(&path).is_err());
+    fs::write(&path, manifest(&config("unknown")).to_string()).unwrap();
+    assert!(load_config(&path).is_err());
+    let mut old = manifest(&config(record::MODE_STANDARD));
+    old["version"] = 2.into();
+    fs::write(&path, old.to_string()).unwrap();
+    assert!(load_config(&path).is_err());
+}
+#[test]
+fn launch_key_file_matches_the_manifest() {
+    let entry = config(record::MODE_STANDARD);
+    let key = &entry.launch_key;
+    let task = &entry.game_task;
+    let parsed = util::parse_key_file(&format!("key={key}\r\ntask={task}\r\n")).unwrap();
+    assert_eq!(parsed.key, *key);
+    assert_eq!(parsed.task, *task);
+    for invalid in [
+        format!("task={task}"),
+        format!("key={key}"),
+        format!("key=bad\ntask={task}"),
+        format!("key={key}\ntask=unexpected\\subtask"),
+    ] {
+        assert!(util::parse_key_file(&invalid).is_err());
+    }
 }
 // The only child entry point. It reads fixed fixture names and never runs a configured target.
 #[test]
 #[ignore = "started by the parent integration test"]
 fn log_worker() {
     let root = util::exe_dir();
-    assert_eq!(
-        std::env::current_dir().unwrap().canonicalize().unwrap(),
-        root.canonicalize().unwrap()
-    );
     assert!(root
         .canonicalize()
         .unwrap()
@@ -134,11 +178,21 @@ fn log_worker() {
         std::env::current_exe().unwrap().file_name().unwrap(),
         "probe.exe"
     );
-    let cfg = RecordConfig::load(&root.join("test.ini")).unwrap();
+    let cfg = load_config(&root.join(record::STORE_FILE)).unwrap();
+    let expected = if std::env::var_os("FIXTURE_EXPLICIT_DIR").is_some() {
+        root.join("指定 起始位置")
+    } else {
+        root.clone()
+    };
+    assert_eq!(
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
     let marker = std::env::var("FIXTURE_MARKER").unwrap();
     assert!(!marker.is_empty());
-    util::init_logger(cfg.is_interactive());
-    util::helper_event(true);
+    util::init_logger(cfg.is_standard());
+    util::set_log_record(&cfg.id);
+    util::helper_event(&cfg.id, true);
     for event in [
         "ERROR: rejected target",
         "ERROR: malformed",
@@ -149,20 +203,20 @@ fn log_worker() {
         "Launching program",
         "unknown",
     ] {
-        util::log(&format!("{event} {marker}"));
+        util::log(&format!("{event} {marker} {}", cfg.launch_key));
     }
-    util::helper_event(false);
+    util::helper_event(&cfg.id, false);
     fs::write(
         root.join("finished.txt"),
         format!("{}|{}|{}", std::process::id(), cfg.mode, cfg.name),
     )
     .unwrap();
 }
-fn run_case(mode: &str) {
+fn run_case(mode: &str, explicit: bool) {
     let tmp = Temp::new(mode);
     let root = &tmp.0;
     let config = config(mode);
-    fs::write(root.join("test.ini"), config.to_ini()).unwrap();
+    fs::write(root.join(record::STORE_FILE), manifest(&config).to_string()).unwrap();
     let exe = root.join("probe.exe");
     // Use a private copy so the real logger and rotation write only within this test directory.
     fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
@@ -178,8 +232,23 @@ fn run_case(mode: &str) {
         "Synthetic-标记-{:016x}",
         std::collections::hash_map::RandomState::new().hash_one(42u32)
     );
-    let mut child = Command::new(exe)
-        .current_dir(root)
+    let mut command = Command::new(&exe);
+    command.env_remove("FIXTURE_EXPLICIT_DIR");
+    let workdir = if explicit {
+        let dir = root.join("指定 起始位置");
+        fs::create_dir(&dir).unwrap();
+        command.env("FIXTURE_EXPLICIT_DIR", "1");
+        Some(util::display_path(&dir))
+    } else {
+        None
+    };
+    let spec = util::LaunchSpec {
+        exe: util::display_path(&exe.canonicalize().unwrap()),
+        cmdline: Vec::new(),
+        workdir,
+    };
+    let mut child = command
+        .current_dir(spec.effective_workdir().unwrap())
         .args(["--exact", "log_worker", "--ignored", "--test-threads=1"])
         .env("FIXTURE_MARKER", &marker)
         .spawn()
@@ -203,26 +272,32 @@ fn run_case(mode: &str) {
     let events = fs::read_to_string(&log).unwrap();
     assert_eq!(
         events.lines().count(),
-        if config.is_interactive() { 7 } else { 4 }
+        if config.is_standard() { 7 } else { 4 }
     );
     assert!(events.contains("request.invalid") && events.contains("target.rejected"));
-    assert_eq!(
-        events.contains("shortcut.resolved"),
-        config.is_interactive()
-    );
+    assert_eq!(events.contains("shortcut.resolved"), config.is_standard());
     let helpers = fs::read_to_string(root.join("launcher-helper.log")).unwrap();
     assert!(helpers.contains("helper.start") && helpers.contains("helper.exit"));
-    for file in fs::read_dir(root).unwrap().flatten() {
-        if file.file_name() != "probe.exe" {
+    let suffix = format!("pid={pid} record={}", config.id);
+    assert!(events
+        .lines()
+        .chain(helpers.lines())
+        .all(|line| line.ends_with(&suffix)));
+    assert!(!events.contains(&config.launch_key) && !helpers.contains(&config.launch_key));
+    for file in fs::read_dir(root).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() && file.file_name() != "probe.exe" {
             check_marker(&file.path(), &marker);
         }
     }
 }
 #[test]
 fn password_config_normal_log() {
-    run_case("password");
+    run_case(record::MODE_PASSWORD, false);
+    run_case(record::MODE_PASSWORD, true);
 }
 #[test]
-fn interactive_config_debug_log() {
-    run_case("interactive");
+fn standard_config_debug_log() {
+    run_case(record::MODE_STANDARD, false);
+    run_case(record::MODE_STANDARD, true);
 }

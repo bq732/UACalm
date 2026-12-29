@@ -1,36 +1,15 @@
-//! Preferences are per window. Never change user or machine settings.
+//! The theme belongs to this installation. Never change Windows settings.
+use crate::store::ThemeMode as Mode;
 use egui::{Theme, Ui};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub enum Mode {
-    #[default]
-    Auto,
-    Light,
-    Dark,
-}
 impl Mode {
     fn next(self) -> Self {
         match self {
             Self::Auto => Self::Light,
             Self::Light => Self::Dark,
             Self::Dark => Self::Auto,
-        }
-    }
-    pub fn as_value(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-    pub fn from_value(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            _ => None,
         }
     }
     fn name(self) -> &'static str {
@@ -109,16 +88,16 @@ pub struct Appearance {
     changed: bool,
 }
 impl Appearance {
-    /// Apply the persisted user choice before the first native theme sync.
-    pub fn apply_initial_mode(&mut self, mode: Option<Mode>) {
-        if let Some(mode) = mode {
+    /// Loading or restoring a manifest must not generate another save event.
+    pub fn apply_saved_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
             self.mode = mode;
             self.last = None;
-            self.applied = None;
         }
+        self.changed = false;
     }
-    pub fn mode_value(&self) -> &'static str {
-        self.mode.as_value()
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
@@ -265,16 +244,18 @@ mod tests {
     #[test]
     fn persisted_mode_values_roundtrip() {
         for mode in [Mode::Auto, Mode::Dark, Mode::Light] {
-            assert_eq!(Mode::from_value(mode.as_value()), Some(mode));
+            let value = serde_json::to_value(mode).unwrap();
+            assert_eq!(Mode::from_value(value.as_str().unwrap()), Some(mode));
         }
         assert_eq!(Mode::from_value(" DARK "), Some(Mode::Dark));
         assert_eq!(Mode::from_value(""), None);
         assert_eq!(Mode::from_value("system"), None);
         let mut state = Appearance::default();
-        state.apply_initial_mode(Some(Mode::Dark));
-        assert_eq!(state.mode_value(), "dark");
-        state.apply_initial_mode(None);
-        assert_eq!(state.mode_value(), "dark");
+        state.apply_saved_mode(Mode::Dark);
+        assert_eq!(state.mode(), Mode::Dark);
+        state.apply_saved_mode(Mode::Auto);
+        assert_eq!(state.mode(), Mode::Auto);
+        assert!(!state.take_changed());
     }
     #[test]
     fn three_buttons_have_the_same_size() {

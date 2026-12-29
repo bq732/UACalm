@@ -272,13 +272,8 @@ impl App {
     fn new(ctx: &egui::Context, window: &impl raw_window_handle::HasWindowHandle) -> Self {
         setup_fonts(ctx);
         let mut app = Self::empty();
-        app.appearance.apply_initial_mode(
-            store::load_theme_setting()
-                .as_deref()
-                .and_then(appearance::Mode::from_value),
-        );
-        app.appearance.attach(ctx, window);
         app.init();
+        app.appearance.attach(ctx, window);
         app
     }
     fn empty() -> Self {
@@ -330,6 +325,7 @@ impl App {
         })();
         match loaded {
             Ok(store) => {
+                self.appearance.apply_saved_mode(store.theme);
                 self.store = store;
                 self.local_users = ops::list_local_users();
                 match ops::ensure_global_game_task() {
@@ -359,7 +355,7 @@ impl App {
         if !self.env_error.is_empty() || self.writer.is_none() {
             return;
         }
-        if let Err(e) = store::save_theme_setting(self.appearance.mode_value()) {
+        if let Err(e) = self.store.save_theme(self.appearance.mode()) {
             self.warn(&format!("保存界面设置失败: {e}"));
         }
     }

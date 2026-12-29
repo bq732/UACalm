@@ -1,6 +1,6 @@
-//! Isolated data tests. No Windows management APIs, command runner or scheduled-task implementation.
+//! Accounts, ACL changes and tasks are test doubles. Store tests use the local kernel mutex.
 #![cfg(test)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(dead_code)]
 extern crate self as session_launcher;
 use std::{
@@ -16,8 +16,17 @@ mod identity;
 mod lifecycle;
 #[path = "../../../src/record.rs"]
 pub mod record;
+// Use the actual store's writer lock and random ID generation. Keep unsafe code
+// confined to the imported production modules.
+#[allow(unsafe_code)]
+#[path = "../../src/ffi.rs"]
+mod ffi;
+#[allow(unsafe_code)]
 #[path = "../../src/store.rs"]
 mod store;
+#[allow(unsafe_code)]
+#[path = "../../../src/win.rs"]
+pub mod win;
 use accounts::DenyRights;
 use lifecycle::*;
 use store::{Record, Store};
@@ -26,6 +35,7 @@ use store::{Record, Store};
 struct Model {
     accounts: HashMap<String, String>,
     tasks: HashMap<String, Vec<String>>,
+    key_readers: HashMap<String, Vec<String>>,
     current: String,
     rights: HashMap<String, DenyRights>,
     hidden: HashMap<String, bool>,
@@ -34,13 +44,26 @@ struct Model {
     changes: Vec<String>,
     fail: Option<&'static str>,
 }
+struct TempHome(PathBuf);
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        // Only the new directory that this test created, never a caller-supplied root.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 thread_local! {
- static DB:RefCell<Model>=RefCell::new(Model::default());
- static HOME:PathBuf={
-    static SERIAL:AtomicU32=AtomicU32::new(0);
-    let d=std::env::var_os("TEMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("records-test-{}-{}-{}",std::process::id(),store::now_unix(),SERIAL.fetch_add(1,Ordering::Relaxed)));
-    fs::create_dir(&d).unwrap();d
- };
+    static DB: RefCell<Model> = RefCell::new(Model::default());
+    static HOME: TempHome = {
+        static SERIAL: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "records-test-{}-{}-{}",
+            std::process::id(),
+            store::now_unix(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        TempHome(dir)
+    };
 }
 fn db<T>(f: impl FnOnce(&mut Model) -> T) -> T {
     DB.with(|d| f(&mut d.borrow_mut()))
@@ -68,7 +91,7 @@ fn fixture() -> Store {
     Store::load().unwrap()
 }
 fn sandbox_path(p: &Path) -> Result<(), String> {
-    if !HOME.with(|d| p.starts_with(d) && p != d)
+    if !HOME.with(|d| p.starts_with(&d.0) && p != d.0)
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
@@ -78,13 +101,16 @@ fn sandbox_path(p: &Path) -> Result<(), String> {
 }
 mod util {
     use super::*;
+    pub fn from_wide_ptr(_: *const u16) -> String {
+        unreachable!("isolated account tests must not resolve real Windows SIDs")
+    }
     pub fn display_path(_: &Path) -> String {
-        HOME.with(|d| d.to_str().unwrap().to_owned())
+        HOME.with(|d| d.0.to_str().unwrap().to_owned())
     }
     pub fn current_account_name() -> Option<String> {
         Some(db(|m| m.current.clone()))
     }
-    pub fn verify_admin_only_file(p: &Path) -> Result<(), String> {
+    pub fn verify_private_file(p: &Path) -> Result<(), String> {
         sandbox_path(p)?;
         if p.is_file() {
             Ok(())
@@ -93,10 +119,10 @@ mod util {
         }
     }
 }
-mod ffi {
-    pub fn random_bytes(b: &mut [u8]) {
-        static I: super::AtomicU32 = super::AtomicU32::new(0);
-        b.copy_from_slice(&I.fetch_add(1, super::Ordering::Relaxed).to_le_bytes())
+mod ops {
+    use super::*;
+    pub fn harden_private_file(p: &Path) -> Result<(), String> {
+        util::verify_private_file(p)
     }
 }
 mod accounts {
@@ -151,18 +177,9 @@ mod accounts {
     }
     pub fn remove_dir_tree_no_follow(p: &Path) -> Result<(), String> {
         sandbox_path(p)?;
-        assert!(
-            p.parent() == Some(store::records_dir().as_path())
-                || p.parent() == Some(store::runtime_root().as_path())
-        );
+        assert_eq!(p.parent(), Some(store::records_dir().as_path()));
         step("remove-dir")?;
         if p.exists() {
-            for name in [record::RECORD_FILE, "fixture.txt"] {
-                let f = p.join(name);
-                if f.is_file() {
-                    fs::remove_file(f).unwrap()
-                }
-            }
             fs::remove_dir(p).map_err(|e| e.to_string())?
         }
         Ok(())
@@ -247,22 +264,42 @@ fn tighten_dir(p: &Path) -> Result<(), String> {
 fn deploy_record_files(r: &Record) -> Result<(), String> {
     step("files")?;
     check_paths(r)?;
-    store::write_atomic(&r.runtime_dir().join("fixture.txt"), b"inert")?;
-    store::write_atomic(
-        &r.runtime_dir().join(record::RECORD_FILE),
-        r.config().to_ini().as_bytes(),
-    )
+    fs::create_dir_all(r.record_dir()).map_err(|e| e.to_string())?;
+    store::write_atomic(&store::runtime_root().join("fixture.txt"), b"inert")?;
+    write_key_file(r, &r.launch_key, &r.allowed_sids)
+}
+fn new_launch_key() -> String {
+    static SERIAL: AtomicU32 = AtomicU32::new(1);
+    format!("{:064x}", SERIAL.fetch_add(1, Ordering::Relaxed))
+}
+fn write_key_file(r: &Record, key: &str, sids: &[String]) -> Result<(), String> {
+    let path = r.key_path();
+    sandbox_path(&path)?;
+    assert!(record::valid_launch_key(key));
+    step("write-key")?;
+    let content = format!("key={key}\ntask={}\n", r.game_task);
+    store::write_atomic(&path, content.as_bytes())?;
+    // The reader list follows the file through a rename. Track it by record ID.
+    db(|m| m.key_readers.insert(r.id.clone(), sids.to_vec()));
+    Ok(())
+}
+fn remove_key_file(r: &Record) -> Result<(), String> {
+    let path = r.key_path();
+    sandbox_path(&path)?;
+    step("remove-key")?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    db(|m| m.key_readers.remove(&r.id));
+    Ok(())
 }
 fn register(t: &str) -> Result<(), String> {
     step("register")?;
     db(|m| m.tasks.insert(t.into(), vec![]));
     Ok(())
 }
-fn register_interactive_task(r: &Record) -> Result<(), String> {
-    register(&r.game_task)
-}
-fn register_game_task(r: &Record) -> Result<(), String> {
-    register(&r.game_task)
+fn register_global_game_task() -> Result<(), String> {
+    register(&store::global_game_task())
 }
 fn register_helper_task(r: &Record, _: &str) -> Result<(), String> {
     register(&r.helper_task)
@@ -274,18 +311,15 @@ fn lock_task_acl(t: &str, sids: &[String]) -> Result<(), String> {
         Ok(())
     })
 }
-fn apply_game_task_acl(r: &Record, sids: &[String]) -> Result<(), String> {
-    lock_task_acl(&r.game_task, sids)
+fn lock_global_game_task_acl() -> Result<(), String> {
+    lock_task_acl(
+        &store::global_game_task(),
+        &[record::AUTHENTICATED_USERS_SID.into()],
+    )
 }
-fn revoke_task_grants(task: &str, sids: &[String]) -> Result<(), String> {
-    step("revoke")?;
-    db(|m| {
-        m.tasks
-            .get_mut(task)
-            .ok_or("missing task")?
-            .retain(|s| !sids.contains(s));
-        Ok(())
-    })
+fn apply_game_task_acl(r: &Record) -> Result<(), String> {
+    assert_eq!(r.game_task, store::global_game_task());
+    lock_global_game_task_acl()
 }
 fn desktop_remove_sid_ace(_: &str) -> Result<(), String> {
     step("desktop")
@@ -294,7 +328,7 @@ fn request(mode: bool, new: bool) -> CreateRequest {
     static SERIAL: AtomicU32 = AtomicU32::new(1);
     CreateRequest {
         name: format!("测试记录{}", SERIAL.fetch_add(1, Ordering::Relaxed)),
-        interactive: mode,
+        standard: mode,
         create_new_admin: new,
         admin_account: if new { "dedicated" } else { "owner" }.into(),
         existing_password: if mode || new {
@@ -326,45 +360,68 @@ fn touched(key: &str) -> bool {
     db(|m| m.changes.iter().any(|c| c == key))
 }
 fn grants(r: &Record) -> Vec<String> {
-    db(|m| m.tasks[&r.game_task].clone())
+    db(|m| m.key_readers[&r.id].clone())
+}
+fn assert_global_task() {
+    db(|m| {
+        assert_eq!(
+            m.tasks[&store::global_game_task()],
+            [record::AUTHENTICATED_USERS_SID]
+        )
+    });
+}
+fn assert_config(r: &Record) {
+    let text = fs::read_to_string(store::store_path()).unwrap();
+    let manifest = record::StoreFile::parse(&text).unwrap();
+    let entry = manifest.by_name(&r.name).unwrap();
+    assert_eq!(entry.id, r.id);
+    assert_eq!(entry.mode, r.mode);
+    assert_eq!(entry.allowed_sids, r.allowed_sids);
+    assert_eq!(entry.allowed_sids, grants(r));
+    assert_eq!(entry.launch_key, r.launch_key);
+    assert_eq!(entry.game_task, store::global_game_task());
+    assert_eq!(entry.validate().is_ok(), !r.allowed_sids.is_empty());
+    assert_eq!(
+        fs::read_to_string(r.key_path()).unwrap(),
+        format!("key={}\ntask={}\n", entry.launch_key, entry.game_task)
+    );
 }
 fn lifecycle_case(mode: bool, new: bool) {
     let mut s = fixture();
     let r = create_record(&mut s, request(mode, new)).unwrap();
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
     assert_eq!(db(|m| m.tasks.len()), if mode { 1 } else { 2 });
-    assert_eq!(
-        record::RecordConfig::load(&ini).unwrap().is_interactive(),
-        mode
-    );
+    assert_global_task();
+    assert_config(&r);
+    assert_eq!(r.standard(), mode);
+    assert_eq!(r.helper_task.is_empty(), mode);
+    assert_eq!(r.admin_account.is_empty(), mode);
     assert_eq!(grants(&r), r.allowed_sids);
-    assert_eq!(
-        r.allowed_users,
-        if mode { vec!["owner"] } else { vec!["one"] }
-    );
+    assert_eq!(r.allowed_users, ["one"]);
     assert!(!s.loaded.as_ref().unwrap().contains("TEST_VALUE"));
     reset();
     s = Store::load().unwrap();
     update_record(&mut s, 0, update(&["two"])).unwrap();
-    assert_eq!(
-        grants(&r),
-        vec![accounts::local_sid(if mode { "owner" } else { "two" }).unwrap()]
-    );
-    assert_eq!(record::RecordConfig::load(&ini).unwrap().name, "修改记录");
-    update_record(&mut s, 0, update(&[])).unwrap();
-    assert_eq!(
-        grants(&r),
-        if mode {
-            vec![r.admin_sid.clone()]
-        } else {
-            Vec::<String>::new()
-        }
-    );
+    assert_eq!(grants(&r), [accounts::local_sid("two").unwrap()]);
+    assert_eq!(s.records[0].name, "修改记录");
+    assert_ne!(s.records[0].launch_key, r.launch_key);
+    assert!(!r.key_path().exists());
+    assert_config(&s.records[0]);
+    let before_clear = s.records[0].clone();
+    if mode {
+        // Standard mode always requires at least one grantee.
+        assert!(update_record(&mut s, 0, update(&[])).is_err());
+        assert_eq!(s.records[0], before_clear);
+    } else {
+        update_record(&mut s, 0, update(&[])).unwrap();
+        assert!(grants(&r).is_empty());
+        assert_ne!(s.records[0].launch_key, before_clear.launch_key);
+    }
     assert_eq!(Store::load().unwrap().records[0].allowed_sids, grants(&r));
-    fs::write(&ini, "bad").unwrap();
-    assert!(record::RecordConfig::load(&ini).is_err());
+    assert_config(&s.records[0]);
+    let key_path = s.records[0].key_path();
+    fs::write(&key_path, "bad").unwrap();
     maintain(&mut s, 0, Maintenance::Repair, "").unwrap();
-    assert_eq!(record::RecordConfig::load(&ini).unwrap().id, r.id);
+    assert_config(&s.records[0]);
     assert_eq!(grants(&r), s.records[0].allowed_sids);
     assert!(!touched("password"));
     if !new {
@@ -373,11 +430,17 @@ fn lifecycle_case(mode: bool, new: bool) {
     }
     delete_record(&mut s, 0, true).unwrap();
     assert!(Store::load().unwrap().records.is_empty());
-    assert!(!r.runtime_dir().exists());
+    assert!(!key_path.exists());
+    assert!(store::runtime_root().join("fixture.txt").is_file());
     assert!(!store::records_dir().join("修改记录").exists());
     assert!(!r.record_dir().exists());
-    assert!(db(|m| m.tasks.is_empty()));
-    assert_eq!(accounts::query(&r.admin_account).unwrap().0, !new);
+    assert_global_task();
+    assert!(db(|m| m.tasks.len() == 1 && m.key_readers.is_empty()));
+    if !mode {
+        assert_eq!(accounts::query(&r.admin_account).unwrap().0, !new);
+    } else {
+        assert!(!touched("delete-account") && !touched("delete-task"));
+    }
     assert_eq!(touched("delete-profile"), new);
 }
 #[test]
@@ -385,7 +448,7 @@ fn dedicated_lifecycle() {
     lifecycle_case(false, true)
 }
 #[test]
-fn interactive_lifecycle() {
+fn standard_lifecycle() {
     lifecycle_case(true, false)
 }
 #[test]
@@ -452,15 +515,16 @@ fn rejected_grant_does_not_write_unreached_policy_or_config() {
     let mut s = fixture();
     let r = create_record(&mut s, request(false, false)).unwrap();
     reset();
-    db(|m| m.fail = Some("acl"));
+    db(|m| m.fail = Some("write-key"));
     let mut u = update(&["two"]);
     u.policy = Some(network_change(&r.admin_account));
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
-    fs::write(&ini, "external-state").unwrap();
+    let runtime = store::runtime_root().join("fixture.txt");
+    fs::write(&runtime, "external-state").unwrap();
     assert!(update_record(&mut s, 0, u).is_err());
     assert_eq!(grants(&r), r.allowed_sids);
     assert!(!touched("policy"), "unreached policy was rewritten");
-    assert_eq!(fs::read_to_string(&ini).unwrap(), "external-state");
+    assert_config(&r);
+    assert_eq!(fs::read_to_string(&runtime).unwrap(), "external-state");
 }
 #[test]
 fn repair_must_not_change_current_operator_policy() {
@@ -535,24 +599,25 @@ fn shared_owner_and_record_survive_until_references_are_removed() {
     assert!(!touched("delete-profile"));
 }
 #[test]
-fn failed_policy_update_leaves_ini_unchanged_and_reverts_grant() {
+fn failed_policy_update_restores_key_and_reverts_grant() {
     let mut s = fixture();
     let r = create_record(&mut s, request(false, false)).unwrap();
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
-    fs::write(&ini, "initial fixture").unwrap();
+    let initial_key = fs::read(r.key_path()).unwrap();
     reset();
     db(|m| m.fail = Some("policy"));
     let mut u = update(&["two"]);
     u.policy = Some(network_change(&r.admin_account));
     assert!(update_record(&mut s, 0, u).is_err());
-    assert_eq!(fs::read_to_string(&ini).unwrap(), "initial fixture");
+    assert_eq!(fs::read(r.key_path()).unwrap(), initial_key);
+    assert_config(&r);
     assert_eq!(grants(&r), r.allowed_sids);
     assert!(Store::load().unwrap().records[0].pending.is_empty());
 }
 #[test]
 fn query_failure_preserves_all_resources() {
     let mut s = fixture();
-    let r = create_record(&mut s, request(true, false)).unwrap();
+    // Only password records have a per-record task to query before deletion.
+    let r = create_record(&mut s, request(false, false)).unwrap();
     reset();
     db(|m| m.fail = Some("query"));
     assert!(delete_record(&mut s, 0, false).is_err());
@@ -607,7 +672,7 @@ fn recreated_grantee_is_not_automatically_reauthorized() {
     db(|m| m.accounts.insert("one".into(), "S-1-5-21-991".into()));
     assert!(update_record(&mut s, 0, update(&["one"])).is_err());
     assert_eq!(grants(&r), r.allowed_sids);
-    assert!(!touched("acl"));
+    assert!(!touched("write-key") && !touched("acl"));
     update_record(&mut s, 0, update(&[])).unwrap();
     assert!(grants(&r).is_empty());
 }
@@ -615,7 +680,8 @@ fn recreated_grantee_is_not_automatically_reauthorized() {
 fn shared_account_recovery_preserves_windows_policy() {
     let mut s = fixture();
     let mut r = create_record(&mut s, request(false, false)).unwrap();
-    create_record(&mut s, request(true, false)).unwrap();
+    let second = create_record(&mut s, request(false, false)).unwrap();
+    assert_eq!(second.admin_sid, r.admin_sid);
     r.pending = "策略更新".into();
     s.put(r).unwrap();
     reset();
@@ -630,6 +696,88 @@ fn saved_pair() -> Store {
     create_record(&mut s, request(true, false)).unwrap();
     s
 }
+
+#[test]
+fn theme_persists_before_first_record_and_survives_task_changes() {
+    use store::ThemeMode::*;
+    let mut s = fixture();
+    assert_eq!(s.theme, Auto);
+    s.save_theme(Dark).unwrap();
+    assert_eq!(fs::read_dir(store::root()).unwrap().count(), 1);
+    let mut s = Store::load().unwrap();
+    assert_eq!(s.theme, Dark);
+    assert!(s.records.is_empty());
+    let r = create_record(&mut s, request(true, false)).unwrap();
+    let backup = store::store_path().with_extension("json.bak");
+    let original = fs::read(&backup).unwrap();
+    reset();
+    for (mode, value) in [(Light, "light"), (Auto, "auto"), (Dark, "dark")] {
+        s.save_theme(mode).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store::store_path()).unwrap()).unwrap();
+        assert_eq!(json["theme"], value);
+        assert!(json["records"][0].get("theme").is_none());
+        assert_eq!(Store::load().unwrap().theme, mode);
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_config(&r);
+    }
+    assert!(db(|m| m.changes.is_empty()));
+    update_record(&mut s, 0, update(&["two"])).unwrap();
+    assert_eq!(Store::load().unwrap().theme, Dark);
+    delete_record(&mut s, 0, false).unwrap();
+    assert_eq!(Store::load().unwrap().theme, Dark);
+}
+
+#[test]
+fn saving_theme_preserves_pending_records_and_extra_fields() {
+    let mut s = saved_pair();
+    s.records[0].pending = "修复".into();
+    s.save().unwrap();
+    let mut json = serde_json::to_value(&s).unwrap();
+    json["records"][0]["extra"] = "keep".into();
+    fs::write(store::store_path(), format!("\u{feff}{json}")).unwrap();
+    let mut s = Store::load().unwrap();
+    s.save_theme(store::ThemeMode::Dark).unwrap();
+    json["theme"] = "dark".into();
+    let reread = Store::load().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(reread.loaded.as_ref().unwrap()).unwrap();
+    assert_eq!(saved, json);
+    assert_eq!(reread.records, s.records);
+    for r in &s.records {
+        assert_config(r);
+    }
+}
+
+#[test]
+fn saving_theme_rejects_external_task_changes() {
+    use store::ThemeMode::*;
+    let mut stale = saved_pair();
+    let mut latest = Store::load().unwrap();
+    update_record(&mut latest, 1, update(&["two"])).unwrap();
+    assert!(stale.save_theme(Light).is_err());
+    assert_eq!(stale.theme, Auto);
+    assert_eq!(Store::load().unwrap().loaded, latest.loaded);
+    assert_config(&latest.records[1]);
+    latest.save_theme(Light).unwrap();
+    assert_eq!(Store::load().unwrap().theme, Light);
+}
+
+#[test]
+fn missing_or_invalid_theme_defaults_to_auto_without_blocking_records() {
+    let s = saved_pair();
+    let mut json = serde_json::to_value(&s).unwrap();
+    json.as_object_mut().unwrap().remove("theme");
+    for value in ["", "null", "false", "123", "{}", r#""unsupported""#] {
+        if !value.is_empty() {
+            json["theme"] = serde_json::from_str(value).unwrap();
+        }
+        fs::write(store::store_path(), json.to_string()).unwrap();
+        let reopened = Store::load().unwrap();
+        assert_eq!(reopened.theme, store::ThemeMode::Auto);
+        assert_eq!(reopened.records, s.records);
+    }
+}
+
 #[test]
 fn damaged_manifest_is_archived_and_last_stable_backup_restored() {
     let mut s = saved_pair();
@@ -726,13 +874,18 @@ fn both_modes_reopen_and_delete_in_reverse_order() {
     let s = saved_pair();
     let first = s.records[0].clone();
     let second = s.records[1].clone();
-    assert!(!first.interactive() && second.interactive());
+    assert!(first.is_password() && second.standard());
+    assert_eq!(first.game_task, second.game_task);
+    assert_ne!(first.launch_key, second.launch_key);
     let mut reopened = Store::load().unwrap();
     delete_record(&mut reopened, 1, false).unwrap();
     let mut remaining = Store::load().unwrap();
     assert_eq!(remaining.records.len(), 1);
     assert_eq!(remaining.records[0].id, first.id);
     assert!(first.record_dir().exists() && !second.record_dir().exists());
+    assert_config(&first);
+    assert!(!second.key_path().exists());
+    assert_global_task();
     delete_record(&mut remaining, 0, false).unwrap();
     assert!(Store::load().unwrap().records.is_empty());
 }
@@ -759,7 +912,7 @@ fn incompatible_layout_is_never_interpreted_as_named_folders() {
 #[test]
 fn missing_manifest_recognizes_runtime_only_data() {
     let _ = fixture();
-    fs::create_dir_all(store::runtime_root().join("r5566")).unwrap();
+    fs::create_dir_all(store::keys_dir()).unwrap();
     assert!(Store::load().is_err());
 }
 
@@ -802,7 +955,7 @@ fn private_input_absent_from_files_through_recovery_and_delete() {
     let mut req = request(false, false);
     req.existing_password = Some(zeroize::Zeroizing::new(marker.clone()));
     let r = create_record(&mut s, req).unwrap();
-    assert!(r.runtime_dir().join(record::RECORD_FILE).is_file());
+    assert_config(&r);
     assert_marker_absent(&marker);
     update_record(&mut s, 0, update(&["two"])).unwrap();
     assert!(store::store_path().with_extension("json.bak").is_file());
@@ -821,14 +974,14 @@ fn private_input_absent_from_files_through_recovery_and_delete() {
 fn comprehensive_repair_handles_missing_task_and_corrupt_files_in_one_pass() {
     let mut s = fixture();
     let mut r = create_record(&mut s, request(false, true)).unwrap();
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
-    fs::write(&ini, "bad").unwrap();
+    fs::write(r.key_path(), "bad").unwrap();
     r.pending = "修复".into();
     s.put(r.clone()).unwrap();
     db(|m| m.tasks.remove(&r.game_task));
     reset();
     maintain(&mut s, 0, Maintenance::Rebuild, "").unwrap();
-    assert_eq!(record::RecordConfig::load(&ini).unwrap().id, r.id);
+    assert_config(&r);
+    assert_global_task();
     assert_eq!(grants(&r), r.allowed_sids);
     assert!(Store::load().unwrap().records[0].pending.is_empty());
     assert!(touched("files") && touched("register") && touched("acl"));
@@ -867,7 +1020,7 @@ fn system_is_authoritative_across_create_shared_save_repair_and_delete() {
     u.policy = Some(edit.clone());
     reset();
     update_record(&mut s, 1, u).unwrap();
-    assert!(touched("policy") && !touched("acl"));
+    assert!(touched("policy") && !touched("write-key") && !touched("acl"));
     assert_eq!(
         read_policy("owner", Some(&r.admin_sid)).unwrap().before,
         edit.value
@@ -937,7 +1090,8 @@ fn creation_failure_leaves_adopted_account_and_policy_intact() {
     req.policy = Some(edit);
     db(|m| m.partial_failure = true);
     assert!(create_record(&mut s, req).is_err());
-    assert!(s.records.is_empty() && db(|m| m.tasks.is_empty()));
+    assert!(s.records.is_empty() && db(|m| m.tasks.len() == 1 && m.key_readers.is_empty()));
+    assert_global_task();
     assert_eq!(
         read_policy("owner", None).unwrap().before,
         LoginPolicy::default()
@@ -1037,8 +1191,7 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
     let r = create_record(&mut s, req).unwrap();
     assert_eq!(r.target_dir(), store::records_dir().join("工具 A"));
     assert_eq!(fs::read_dir(r.record_dir()).unwrap().count(), 0);
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
-    assert!(ini.is_file());
+    assert_config(&r);
     let nested = Path::new("一级").join("二级");
     fs::create_dir_all(r.target_dir().join(&nested)).unwrap();
     fs::write(r.target_dir().join(&nested).join("note.txt"), "unchanged").unwrap();
@@ -1049,7 +1202,8 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
         update_record(&mut s, 0, u).unwrap();
         let rec = &s.records[0];
         assert_eq!(rec.id, r.id);
-        assert_eq!(rec.runtime_dir(), r.runtime_dir());
+        assert_eq!(rec.launch_key, r.launch_key);
+        assert_eq!(rec.game_task, r.game_task);
         assert_eq!(
             fs::canonicalize(rec.target_dir())
                 .unwrap()
@@ -1057,7 +1211,7 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
                 .unwrap(),
             name
         );
-        assert_eq!(record::RecordConfig::load(&ini).unwrap().name, name);
+        assert_config(rec);
         assert_eq!(
             fs::read_to_string(rec.target_dir().join(&nested).join("note.txt")).unwrap(),
             "unchanged"
@@ -1066,6 +1220,7 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
     }
     assert!(db(|m| m.changes.is_empty()));
     assert!(!r.target_dir().exists());
+    assert!(!r.key_path().exists());
 }
 
 #[test]
@@ -1104,14 +1259,13 @@ fn interrupted_rename_is_recovered_by_repair() {
     s.put(r.clone()).unwrap();
     let dest = store::records_dir().join(&r.rename_to);
     fs::rename(r.record_dir(), &dest).unwrap();
-    let mut cfg = r.config();
-    cfg.name = r.rename_to.clone();
-    let ini = r.runtime_dir().join(record::RECORD_FILE);
-    fs::write(&ini, cfg.to_ini()).unwrap();
+    let dest_key = store::key_path(&r.rename_to);
+    fs::rename(r.key_path(), &dest_key).unwrap();
     let mut s = Store::load().unwrap();
     assert!(delete_record(&mut s, 0, false).is_err());
     maintain(&mut s, 0, Maintenance::Repair, "").unwrap();
-    assert_eq!(record::RecordConfig::load(&ini).unwrap().name, r.name);
+    assert_config(&r);
+    assert!(!dest_key.exists());
     assert!(r.record_dir().is_dir() && !dest.exists());
     assert!(s.records[0].pending.is_empty() && s.records[0].rename_to.is_empty());
 }

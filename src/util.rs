@@ -1010,8 +1010,23 @@ pub struct LaunchSpec {
     pub exe: String,
     /// NUL-terminated command line: quoted exe + raw arguments from the shortcut (if any).
     pub cmdline: Vec<u16>,
-    /// Working directory (None = inherit).
+    /// Explicit shortcut directory only. Leave the request field empty for the default.
     pub workdir: Option<String>,
+}
+
+impl LaunchSpec {
+    /// The EXE's parent is checked by verify_admin_only_file, including at the final
+    /// recheck. An explicit shortcut directory is validated separately.
+    pub fn effective_workdir(&self) -> Result<&str, String> {
+        if let Some(wd) = self.workdir.as_deref() {
+            return Ok(wd);
+        }
+        Path::new(&self.exe)
+            .parent()
+            .filter(|dir| dir.is_absolute())
+            .and_then(Path::to_str)
+            .ok_or_else(|| format!("cannot determine program directory for '{}'", self.exe))
+    }
 }
 
 fn is_local_absolute(s: &str) -> bool {
@@ -1580,6 +1595,24 @@ mod tests {
     }
 
     #[test]
+    fn working_directory_uses_final_exe_unless_shortcut_overrides_it() {
+        let mut spec = LaunchSpec {
+            exe: r"D:\应用 目录\bin\工具.exe".into(),
+            cmdline: vec![],
+            workdir: None,
+        };
+        assert_eq!(spec.effective_workdir().unwrap(), r"D:\应用 目录\bin");
+        assert!(spec.workdir.is_none()); // No override in the trigger payload.
+        spec.workdir = Some(r"C:\指定目录".into());
+        assert_eq!(spec.effective_workdir().unwrap(), r"C:\指定目录");
+        spec.workdir = None;
+        spec.exe = r"D:\工具.exe".into();
+        assert_eq!(spec.effective_workdir().unwrap(), r"D:\");
+        spec.exe = "tool.exe".into();
+        assert!(spec.effective_workdir().is_err());
+    }
+
+    #[test]
     fn program_lock_denies_write_and_delete_until_dropped() {
         let p = std::env::temp_dir().join(format!("sesslaunch-lock-{}.tmp", std::process::id()));
         std::fs::write(&p, b"fixture").unwrap();
@@ -1610,7 +1643,11 @@ mod tests {
         };
         assert!(len > 0 && len as usize <= buf.len());
         let final_path = display_path(Path::new(&from_wide_slice(&buf[..len as usize])));
-        assert_eq!(final_path.to_lowercase(), shown.to_lowercase());
+        // TEMP may use an 8.3 alias while the handle resolves to the long path.
+        assert_eq!(
+            std::fs::canonicalize(final_path).unwrap(),
+            std::fs::canonicalize(&p).unwrap()
+        );
         drop(locked);
         let h = unsafe {
             CreateFileW(
