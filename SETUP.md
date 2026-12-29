@@ -156,6 +156,22 @@ cargo build --locked --release -p uacalm
 
 测试覆盖窗口和任务栏图标加载、标题栏贴图复用、主题写入条件、清单校验、启动参数、全局任务与专用账户的权限检查、写入冲突、备份失败、账户身份、任务删除失败、内存中的任务定义、快捷方式、界面离屏渲染和日志轮转。部分测试需要 Windows 本地账户服务、任务计划服务和临时目录。测试不会注册真实任务或创建管理员账户。部署前建议在可还原的隔离 Windows 环境验证两种模式的创建、启动、授权撤销、修复与清理。
 
+### 测试输出与缓存清理
+
+主工作区与 `manager/tests/isolated`、`manager/tests/windows` 各自保留清单和锁文件。仓库根目录的 [`.cargo/config.toml`](.cargo/config.toml) 将三个工作区的编译输出统一到根目录的 `target\`。默认测试产物在 `target\debug\`，Release 产物在 `target\release\`。
+
+在仓库根目录执行下文的 `--manifest-path` 命令，或进入任一测试目录执行 `cargo test --locked --lib`，都能使用这份配置。Cargo 从当前目录向上查找配置。从仓库外调用时，请先切换到仓库根目录。主工作区的 `shared_target` 测试会检查这两种运行位置下的输出路径。两个独立测试包仍需分别运行。
+
+- 清理调试和默认测试产物时，在仓库根目录执行 `cargo clean --profile dev`，可保留 Release 版。
+- 完整清理时，在仓库根目录执行 `cargo clean`。共享的 `target\` 会被整个删除，包括 Release 文件。即使从独立测试目录执行，默认清理范围也相同。清理后先重新构建运行时，再测试或构建管理端。
+
+旧版构建留下的 `manager/tests/isolated/target` 和 `manager/tests/windows/target` 不会自动迁移。确认其中只有旧的编译产物后，可在仓库根目录单独清理一次。
+
+```powershell
+cargo clean --target-dir manager/tests/isolated/target
+cargo clean --target-dir manager/tests/windows/target
+```
+
 ### 窗口和响应测试
 
 Release 配置仅将管理端软件渲染所在的包设为速度优化，三个运行时仍使用体积优化。以下命令分别验证目录通知、窗口切换和离屏绘制耗时。

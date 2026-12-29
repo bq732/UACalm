@@ -57,13 +57,15 @@ cargo build --locked --release --bins -p uacalm-runtime
 cargo build --locked --release -p uacalm
 ```
 
-Run the workspace and the two independent regression suites after building the runtime.
+Run the workspace tests and the two independent regression suites after building the runtime. Each suite keeps its own lockfile. The repository’s [Cargo configuration](.cargo/config.toml) directs all three workspaces to the same `target\` directory at the repository root.
 
 ```powershell
 cargo test --locked --workspace
 cargo test --locked --manifest-path manager/tests/isolated/Cargo.toml --lib
 cargo test --locked --manifest-path manager/tests/windows/Cargo.toml --lib
 ```
+
+Run `cargo clean --profile dev` from the repository root to clear debug and test artifacts while keeping the release binaries.
 
 ## Inspiration and license
 

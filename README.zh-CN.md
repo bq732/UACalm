@@ -57,13 +57,15 @@ cargo build --locked --release --bins -p uacalm-runtime
 cargo build --locked --release -p uacalm
 ```
 
-运行时构建完成后，可运行工作区测试和两套独立回归测试。
+运行时构建完成后，可运行主工作区测试和两套独立回归测试。两套测试各自保留锁文件，三个工作区通过[仓库的 Cargo 配置](.cargo/config.toml)共用根目录的 `target\`。
 
 ```powershell
 cargo test --locked --workspace
 cargo test --locked --manifest-path manager/tests/isolated/Cargo.toml --lib
 cargo test --locked --manifest-path manager/tests/windows/Cargo.toml --lib
 ```
+
+在仓库根目录运行 `cargo clean --profile dev`，可清理调试和测试产物并保留 Release 版程序。
 
 ## 设计灵感与许可
 

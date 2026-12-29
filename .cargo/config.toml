@@ -1,3 +1,7 @@
+# Share the repository's target directory with the two standalone test workspaces.
+[build]
+target-dir = "target"
+
 # Keep the manager and its three embedded executables independent of the VC++ redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
