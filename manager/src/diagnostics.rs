@@ -1,6 +1,13 @@
 //! No Windows handles cross the thread boundary. Keep at most one job in flight.
 use crate::{ops, store::Record};
-use std::{collections::{HashMap, VecDeque}, sync::mpsc};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+};
 fn target_error(error: &str) -> String {
     let reason = if error.contains("target rejected —") {
         "快捷方式指向的程序或其所在目录权限不安全。请核实下方路径和账户，外部文件不会自动修改。"
@@ -20,8 +27,9 @@ fn target_error(error: &str) -> String {
     format!("{reason}\n{error}")
 }
 pub type Results = HashMap<String, Result<(), String>>;
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Snapshot {
+    base: Vec<ops::CheckLine>,
     pub checks: Vec<ops::CheckLine>,
     pub scan_error: Option<String>,
     pub names: Vec<String>,
@@ -37,10 +45,13 @@ struct Job {
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    pub wake: crate::desktop::Wake,
     epoch: u64,
     active: Option<String>,
     recent: VecDeque<(String, Snapshot)>,
     queued: bool,
+    incremental: BTreeSet<String>,
+    cancel: Arc<AtomicBool>,
     manual: bool,
     pub notice: Option<(bool, String)>,
     job: Option<Job>,
@@ -75,11 +86,40 @@ impl Diagnostics {
     // Form changes invalidate outstanding results. Directory notifications just queue
     // one follow-up pass so continuous writes cannot starve the UI.
     pub fn refresh(&mut self) {
+        self.cancel.store(true, Ordering::Release);
         self.epoch = self.epoch.wrapping_add(1);
-        self.queued = true;
+        self.changed();
     }
     pub fn changed(&mut self) {
+        self.incremental.clear();
         self.queued = true;
+    }
+    pub fn paths_changed(&mut self, name: &str, paths: &BTreeSet<PathBuf>) {
+        if self.queued && self.incremental.is_empty() {
+            return;
+        }
+        for p in paths {
+            let mut components = p.iter();
+            if !components
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("records"))
+            {
+                continue;
+            }
+            if !components
+                .next()
+                .is_some_and(|s| s.to_string_lossy().to_uppercase() == name.to_uppercase())
+            {
+                continue;
+            }
+            let rel = components.collect::<PathBuf>();
+            if rel.as_os_str().is_empty() || self.incremental.len() >= 256 {
+                return self.changed();
+            }
+            self.incremental
+                .insert(rel.to_string_lossy().to_uppercase());
+            self.queued = true;
+        }
     }
     pub fn requested(&mut self) {
         self.manual = true;
@@ -129,43 +169,56 @@ impl Diagnostics {
     pub fn busy(&self) -> bool {
         self.manual
     }
-    pub fn tick(&mut self, ctx: &egui::Context, rec: Option<&Record>) {
-        if let Some(job) = &self.job {
-            match job.result.try_recv() {
-                Ok(reply) => {
-                    self.job = None;
-                    if reply.epoch == self.epoch {
-                        self.accept(reply.snap);
+    fn collect(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        match job.result.try_recv() {
+            Ok(reply) => {
+                self.job = None;
+                if reply.epoch != self.epoch {
+                    return false;
+                }
+                let redraw = self.manual || reply.snap != self.snap;
+                self.accept(reply.snap);
+                redraw
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                if !self.queued {
+                    self.accept(failed("检查中断，将自动重试。".into()));
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if let Ok((epoch, names)) = job.listing.try_recv() {
+                    if epoch == self.epoch {
+                        self.snap.names = names;
+                        self.snap.scan_error = None;
+                        return true;
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.job = None;
-                    if !self.queued {
-                        self.accept(failed("检查中断，将自动重试。".into()));
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if let Ok((epoch, names)) = job.listing.try_recv() {
-                        if epoch == self.epoch {
-                            self.snap.names = names;
-                            self.snap.scan_error = None;
-                        }
-                    }
-                    return;
-                }
+                false
             }
         }
-        let Some(rec) = rec else { return };
-        if !std::mem::take(&mut self.queued) {
-            return;
+    }
+    pub fn tick(&mut self, ctx: &egui::Context, rec: Option<&Record>) -> bool {
+        let redraw = self.collect();
+        let Some(rec) = rec else { return redraw };
+        if self.job.is_some() || !std::mem::take(&mut self.queued) {
+            return redraw;
         }
         let rec = rec.clone();
         let epoch = self.epoch;
         let (tx, result) = mpsc::channel();
         let (early, listing) = mpsc::channel();
         self.job = Some(Job { result, listing });
-        let ctx = ctx.clone();
+        let wake = self.wake.or_repaint(ctx);
         let previous = self.snap.names.clone();
+        let changed = std::mem::take(&mut self.incremental);
+        let reuse =
+            !changed.is_empty() && !self.snap.base.is_empty() && self.snap.scan_error.is_none();
+        let cached = reuse.then(|| (self.snap.base.clone(), self.snap.targets.clone()));
+        self.cancel = Arc::default();
+        let cancelled = self.cancel.clone();
         std::thread::spawn(move || {
             let snap = match ops::check_paths(&rec) {
                 Err(error) => failed(error),
@@ -173,18 +226,42 @@ impl Diagnostics {
                     let names = ops::scan_targets(&rec);
                     if names != previous {
                         let _ = early.send((epoch, names.clone()));
-                        ctx.request_repaint();
+                        wake.send();
                     }
-                    let targets = names
-                        .iter()
-                        .map(|n| {
-                            (
-                                n.clone(),
-                                ops::verify_target(&rec, n).map_err(|e| target_error(&e)),
-                            )
-                        })
-                        .collect::<Results>();
-                    let mut checks = ops::verify_record(&rec);
+                    let mut targets = Results::new();
+                    for n in &names {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let key = n.to_uppercase();
+                        let cached_result = cached
+                            .as_ref()
+                            .and_then(|(_, results)| results.get(n))
+                            .filter(|_| {
+                                !key.ends_with(".LNK")
+                                    && !std::path::Path::new(&key)
+                                        .ancestors()
+                                        .any(|p| changed.contains(p.to_string_lossy().as_ref()))
+                            });
+                        let result = cached_result.cloned().unwrap_or_else(|| {
+                            ops::verify_target(&rec, n).map_err(|e| target_error(&e))
+                        });
+                        targets.insert(n.clone(), result);
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        // The epoch has changed. Publish an obsolete result to release
+                        // the single worker slot and immediately service the new record.
+                        let _ = tx.send(Reply {
+                            epoch,
+                            snap: Snapshot::default(),
+                        });
+                        wake.send();
+                        return;
+                    }
+                    let base = cached
+                        .map(|(checks, _)| checks)
+                        .unwrap_or_else(|| ops::verify_record(&rec));
+                    let mut checks = base.clone();
                     let valid = targets.values().filter(|v| v.is_ok()).count();
                     checks.push(ops::CheckLine {
                         ok: valid > 0 && valid == names.len(),
@@ -203,6 +280,7 @@ impl Diagnostics {
                         }
                     }
                     Snapshot {
+                        base,
                         checks,
                         names,
                         targets,
@@ -211,8 +289,9 @@ impl Diagnostics {
                 }
             };
             let _ = tx.send(Reply { epoch, snap });
-            ctx.request_repaint();
+            wake.send();
         });
+        redraw
     }
 }
 fn failed(text: String) -> Snapshot {
@@ -298,4 +377,26 @@ fn validation_shows_full_error_once_and_again_on_request() {
     d.requested();
     d.accept(failure());
     assert!(d.notice.take().unwrap().0);
+}
+
+#[test]
+fn directory_events_are_scoped_and_a_full_refresh_wins() {
+    let mut d = Diagnostics::default();
+    d.paths_changed(
+        "甲",
+        &[
+            PathBuf::from(r"records\乙\file.exe"),
+            PathBuf::from(r"runtime\session-launcher.log"),
+        ]
+        .into(),
+    );
+    assert!(!d.queued);
+    d.paths_changed("甲", &[PathBuf::from(r"records\甲\sub\file.exe")].into());
+    assert!(d.queued && d.incremental.contains(r"SUB\FILE.EXE"));
+    d.changed();
+    d.paths_changed("甲", &[PathBuf::from(r"records\甲\foo")].into());
+    assert!(d.queued && d.incremental.is_empty());
+    let cancelled = d.cancel.clone();
+    d.select("乙");
+    assert!(cancelled.load(Ordering::Acquire));
 }

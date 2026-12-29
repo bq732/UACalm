@@ -146,7 +146,7 @@ fn audit_event(msg: &str, debug: bool) -> Option<&'static str> {
         || msg.starts_with("Pre-launch re-validation failed")
     {
         "target.recheck.failed"
-    } else if msg.starts_with("ERROR: malformed") || msg.starts_with("ERROR: exactly one") {
+    } else if msg.starts_with("ERROR: malformed") {
         "request.invalid"
     } else if msg.starts_with("ERROR: No active") {
         "session.unavailable"
@@ -187,6 +187,10 @@ pub fn log(msg: &str) {
 #[test]
 fn redaction_and_rotation() {
     assert_eq!(audit_event("ERROR: secret", true), Some("operation.failed"));
+    assert_eq!(
+        audit_event("ERROR: malformed task arguments", false),
+        Some("request.invalid")
+    );
     assert_eq!(audit_event("Shortcut password", false), None);
     assert_eq!(
         audit_event("Shortcut password", true),
@@ -764,10 +768,7 @@ pub fn parse_key_file(text: &str) -> Result<KeyFile, String> {
     if !crate::record::valid_launch_key(&key) {
         return Err("启动凭证文件内容无效".into());
     }
-    if task.is_empty()
-        || task.len() > 200
-        || task.chars().any(|c| c.is_control() || c == '"' || c == '\\')
-    {
+    if !crate::record::is_global_game_task(&task) {
         return Err("启动凭证文件中的任务名无效".into());
     }
     Ok(KeyFile { key, task })

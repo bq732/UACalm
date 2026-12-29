@@ -128,17 +128,22 @@ fn incomplete_or_unknown_configs_rejected() {
             "allowed_users",
             "allowed_sids",
             "admin_account",
+            "admin_sid",
             "helper_task",
         ] {
             let mut broken = good.clone();
             let entry = &mut broken["records"][0];
-            if mode == record::MODE_STANDARD && matches!(field, "admin_account" | "helper_task") {
-                entry[field] = "unexpected".into();
-            } else {
-                entry.as_object_mut().unwrap().remove(field).unwrap();
-            }
+            entry.as_object_mut().unwrap().remove(field).unwrap();
             fs::write(&path, broken.to_string()).unwrap();
             assert!(load_config(&path).is_err(), "{mode} / {field}");
+        }
+        if mode == record::MODE_STANDARD {
+            for field in ["admin_account", "helper_task"] {
+                let mut broken = good.clone();
+                broken["records"][0][field] = "unexpected".into();
+                fs::write(&path, broken.to_string()).unwrap();
+                assert!(load_config(&path).is_err(), "{mode} / unexpected {field}");
+            }
         }
     }
     fs::write(&path, manifest(&config("unknown")).to_string()).unwrap();
@@ -161,6 +166,8 @@ fn launch_key_file_matches_the_manifest() {
         format!("key={key}"),
         format!("key=bad\ntask={task}"),
         format!("key={key}\ntask=unexpected\\subtask"),
+        format!("key={key}\ntask=Elevate-Game"),
+        format!("key={key}\ntask=Elevate-r123-Game"),
     ] {
         assert!(util::parse_key_file(&invalid).is_err());
     }

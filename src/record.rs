@@ -13,9 +13,8 @@
 //!                                     record's allowed users + admin/SYSTEM)
 //!
 //! One global SYSTEM task per installation (`Elevate-Game-<16 hex>`, derived from the
-//! program directory) serves every non-password-mode record in that installation;
-//! multiple deployments on the same computer therefore keep independent tasks.
-//! password-mode records additionally have their own per-record token-host task.
+//! program directory) serves every record in that installation. Password-mode records
+//! additionally have their own per-record token-host task.
 //! standard ("automatic elevation") records have no per-record task: the global SYSTEM
 //! task runs them, using the logged-on user's existing full admin token when that user is
 //! an administrator, or a one-off S4U admin token when the user is a standard user.
@@ -43,6 +42,11 @@ pub fn global_game_task_for(install: &Path) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{}-{:016x}", GLOBAL_GAME_TASK_PREFIX, hash)
+}
+
+/// Only password-mode records have a dedicated task.
+pub fn helper_task_name(id: &str) -> String {
+    format!("Elevate-{id}-Helper")
 }
 
 /// True for a task name produced by `global_game_task_for`.
@@ -121,7 +125,6 @@ pub fn key_path(runtime: &Path, name: &str) -> PathBuf {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct StoreFile {
     pub version: u32,
-    #[serde(default)]
     pub records: Vec<RecordEntry>,
 }
 
@@ -129,21 +132,13 @@ pub struct StoreFile {
 pub struct RecordEntry {
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub admin_account: String,
-    #[serde(default)]
     pub admin_sid: String,
-    #[serde(default)]
     pub allowed_users: Vec<String>,
-    #[serde(default)]
     pub allowed_sids: Vec<String>,
-    #[serde(default)]
     pub helper_task: String,
-    #[serde(default)]
     pub game_task: String,
-    #[serde(default)]
     pub mode: String,
-    #[serde(default)]
     pub launch_key: String,
 }
 
@@ -176,32 +171,27 @@ impl RecordEntry {
                     .split('-')
                     .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         };
+        if !is_global_game_task(&self.game_task) {
+            return Err(format!("记录 {} 的全局任务名无效", self.name));
+        }
         if self.is_password() {
             if self.admin_account.is_empty()
-                || self.helper_task.is_empty()
-                || !is_global_game_task(&self.game_task)
+                || !sid_ok(&self.admin_sid)
+                || self.helper_task != helper_task_name(&self.id)
             {
-                return Err(format!("记录 {} 的存储密码模式配置不完整", self.name));
+                return Err(format!("记录 {} 的专用管理员账户配置不完整", self.name));
             }
-            if self.allowed_sids.is_empty()
-                || self.allowed_sids.len() != self.allowed_users.len()
-                || !self.allowed_sids.iter().all(|s| sid_ok(s))
-            {
-                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
-            }
-        } else {
-            if !self.admin_account.is_empty()
-                || !self.helper_task.is_empty()
-                || !is_global_game_task(&self.game_task)
-            {
-                return Err(format!("记录 {} 的自动提权模式配置不完整", self.name));
-            }
-            if self.allowed_sids.is_empty()
-                || self.allowed_sids.len() != self.allowed_users.len()
-                || !self.allowed_sids.iter().all(|s| sid_ok(s))
-            {
-                return Err(format!("记录 {} 的可提权用户配置无效", self.name));
-            }
+        } else if !self.admin_account.is_empty()
+            || !self.admin_sid.is_empty()
+            || !self.helper_task.is_empty()
+        {
+            return Err(format!("记录 {} 的自动提权模式配置异常", self.name));
+        }
+        if self.allowed_sids.is_empty()
+            || self.allowed_sids.len() != self.allowed_users.len()
+            || !self.allowed_sids.iter().all(|s| sid_ok(s))
+        {
+            return Err(format!("记录 {} 的可提权用户配置无效", self.name));
         }
         Ok(())
     }
@@ -265,10 +255,11 @@ mod tests {
             {"id":"r100","name":"测试 A","admin_account":"adm","admin_sid":"S-1-5-21-1-1001",
              "allowed_users":["u1"],"allowed_sids":["S-1-5-21-1-1002"],
              "helper_task":"Elevate-r100-Helper","game_task":"Elevate-Game-0123456789abcdef","mode":"password",
-             "launch_key":"0123456789abcdef0123456789abcdef"},
-            {"id":"r101","name":"标准","allowed_users":["u2"],"allowed_sids":["S-1-5-21-1-1003"],
+             "launch_key":"abababababababababababababababababababababababababababababababab"},
+            {"id":"r101","name":"标准","admin_account":"","admin_sid":"","helper_task":"",
+             "allowed_users":["u2"],"allowed_sids":["S-1-5-21-1-1003"],
              "game_task":"Elevate-Game-fedcba9876543210","mode":"standard",
-             "launch_key":"fedcba9876543210fedcba9876543210"}
+             "launch_key":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}
           ]
         }"#;
         let store = StoreFile::parse(text).unwrap();
@@ -281,8 +272,23 @@ mod tests {
             r.validate().unwrap();
         }
         assert!(StoreFile::parse(r#"{"version":2,"records":[]}"#).is_err());
+        assert!(StoreFile::parse(r#"{"version":3}"#).is_err());
+        let mut missing: serde_json::Value = serde_json::from_str(text).unwrap();
+        missing["records"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("mode");
+        assert!(StoreFile::parse(&missing.to_string()).is_err());
         assert!(StoreFile::parse("{").is_err());
-        // missing / invalid key, wrong task config, removed interactive mode
+        let mut bad = store.records[0].clone();
+        bad.admin_sid.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = store.records[0].clone();
+        bad.helper_task = helper_task_name("r999");
+        assert!(bad.validate().is_err());
+        let mut bad = store.records[1].clone();
+        bad.admin_sid = store.records[0].admin_sid.clone();
+        assert!(bad.validate().is_err());
         let mut bad = store.records[0].clone();
         bad.launch_key.clear();
         assert!(bad.validate().is_err());

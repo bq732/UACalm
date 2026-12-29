@@ -20,6 +20,7 @@ const LAUNCHER_EXE: &str = "SessionLauncher.exe";
 const TRIGGER_EXE: &str = "SessionTrigger.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct CheckLine {
     pub ok: bool,
     pub text: String,
@@ -413,26 +414,12 @@ fn set_obj_sddl(is_winsta: bool, name: &str, sddl: &str) -> Result<(), String> {
     res
 }
 
-fn current_logon_sid() -> String {
-    unsafe {
-        let mut tok: win::HANDLE = std::ptr::null_mut();
-        if win::OpenProcessToken(win::GetCurrentProcess(), win::TOKEN_QUERY, &mut tok) == 0
-            || tok.is_null()
-        {
-            return String::new();
-        }
-        let sid = util::token_logon_sid_string(tok).unwrap_or_default();
-        win::CloseHandle(tok);
-        sid
-    }
-}
-
-/// Remove every ACE belonging to `sid` from the current session's winsta0 and default desktop.
+/// Remove the account's allow entries from the current session's winsta0 and default desktop.
 pub fn desktop_remove_sid_ace(sid: &str) -> Result<String, String> {
     let mut msgs = Vec::new();
     for (is_winsta, name) in [(true, "winsta0"), (false, "default")] {
         let cur = get_obj_sddl(is_winsta, name)?;
-        let (new, removed) = sddl::remove_sid_aces(&cur, &[sid.to_string()], None);
+        let (new, removed) = sddl::remove_sid_aces(&cur, sid);
         if removed > 0 {
             set_obj_sddl(is_winsta, name, &new)?;
             msgs.push(format!("{}: 移除 {} 条 ACE({})", name, removed, sid));
@@ -440,29 +427,6 @@ pub fn desktop_remove_sid_ace(sid: &str) -> Result<String, String> {
     }
     if msgs.is_empty() {
         Ok("桌面 DACL 中没有该账户的 ACE".to_string())
-    } else {
-        Ok(msgs.join("；"))
-    }
-}
-
-/// Clean old residue (S-1-5-4 and non-current S-1-5-5-* ACEs with our masks) from the current
-/// session's winsta0 / default desktop.
-pub fn desktop_cleanup_residue() -> Result<String, String> {
-    let keep = current_logon_sid();
-    if keep.is_empty() {
-        return Err("无法识别当前登录会话，已停止清理桌面权限".into());
-    }
-    let mut msgs = Vec::new();
-    for (is_winsta, name, mask) in [(true, "winsta0", 0x37fu32), (false, "default", 0x1ffu32)] {
-        let cur = get_obj_sddl(is_winsta, name)?;
-        let (new, removed) = sddl::remove_desktop_residue(&cur, mask, &keep);
-        if removed > 0 {
-            set_obj_sddl(is_winsta, name, &new)?;
-            msgs.push(format!("{}: 移除 {} 条残留 ACE", name, removed));
-        }
-    }
-    if msgs.is_empty() {
-        Ok("桌面 DACL 没有旧残留".to_string())
     } else {
         Ok(msgs.join("；"))
     }
@@ -625,23 +589,16 @@ pub fn lock_task_acl(task_name: &str, run_sids: &[String]) -> Result<(), String>
     ))
 }
 
-/// Lock the record's launch task ACL: every record (password and automatic-elevation)
-/// uses the shared global SYSTEM task (run-only for Authenticated Users; requests are
-/// authenticated by the per-record launch key).
-pub fn apply_game_task_acl(_record: &Record) -> Result<(), String> {
-    lock_global_game_task_acl()
-}
-
 #[path = "lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::*;
 pub fn scan_targets(record: &Record) -> Vec<String> {
-    util::list_targets_in(&record.target_dir())
+    util::list_targets_in(&record.record_dir())
 }
 
 pub fn target_abs(record: &Record, rel: &str) -> Result<PathBuf, String> {
     let rel = util::check_rel_lexical(rel)?;
-    let tdir = record.target_dir();
+    let tdir = record.record_dir();
     let base = std::fs::canonicalize(&tdir)
         .map_err(|e| format!("cannot access '{}': {}", tdir.display(), e))?;
     let canon =
@@ -672,7 +629,7 @@ pub fn verify_target(record: &Record, rel: &str) -> Result<(), String> {
 /// Open the named record folder in Explorer (creates + tightens it if missing).
 pub fn open_target_dir(record: &Record) -> Result<String, String> {
     check_paths(record)?;
-    let tdir = record.target_dir();
+    let tdir = record.record_dir();
     if !tdir.is_dir() {
         std::fs::create_dir_all(&tdir).map_err(|e| format!("mkdir '{}': {}", tdir.display(), e))?;
         tighten_dir(&tdir)?;
@@ -806,6 +763,7 @@ pub fn create_desktop_shortcut(record: &Record, rel: &str, user: &str) -> Result
 #[path = "permissions.rs"]
 mod permissions;
 pub use permissions::Watch;
+pub(crate) use permissions::dedicated;
 
 #[path = "health.rs"]
 mod health;

@@ -77,7 +77,11 @@ impl NewForm {
                 .allowed_users
                 .split([',', ';', '\n', '、', '，', ' '])
                 .any(|s| !s.trim().is_empty());
-            return if has_user { None } else { Some("请填写可提权用户") };
+            return if has_user {
+                None
+            } else {
+                Some("请填写可提权用户")
+            };
         }
         let account = &self.admin_account;
         if account.trim().is_empty() {
@@ -140,17 +144,31 @@ impl App {
             Destination::Close => {
                 self.new_form = None;
                 self.edit = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.environment.theme_pending() {
+                    self.close_pending = true;
+                    self.wake.send();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
 
     pub(super) fn modal_open(&self) -> bool {
-        self.confirm.is_some() || self.delete_dialog.is_some() || self.shortcut_dialog.is_some()
+        self.job.is_some()
+            || self.confirm.is_some()
+            || self.delete_dialog.is_some()
+            || self.shortcut_dialog.is_some()
     }
 
     pub(super) fn window_events(&mut self, ctx: &egui::Context) {
         let close = ctx.input(|i| i.viewport().close_requested());
+        if close && !self.dirty() && (self.job.is_some() || self.environment.theme_pending()) {
+            self.close_pending = true;
+            self.wake.send();
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
         if close && (self.modal_open() || self.dirty()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.modal_open() {
@@ -190,8 +208,7 @@ impl Confirm {
             Self::Discard(_) => "放弃未保存的修改？",
             Self::Maintain(_, op, _) => op.label(),
             Self::Restore => "从备份恢复清单",
-            Self::Desktop(Some(_)) => "清理本账户桌面权限",
-            Self::Desktop(None) => "清理历史桌面权限",
+            Self::Desktop(_) => "清理本账户桌面权限",
             Self::ClearLogs => "清理运行日志",
             Self::ClearGlobalTask => "删除全局 SYSTEM 任务",
         }
@@ -217,7 +234,7 @@ mod tests {
 
     fn editing() -> App {
         let mut app = App::empty();
-        let record: Record = serde_json::from_str(r#"{"id":"r1","name":"测试记录","admin_account":"LocalAdmin","helper_task":"Elevate-r1-Helper","game_task":"Elevate-r1-Game","admin_sid":"S-1-5-21-10"}"#).unwrap();
+        let record = store::test_record("r1", "测试记录", "LocalAdmin");
         app.store.records.push(record);
         app.select("r1".into());
         assert!(!app.dirty());

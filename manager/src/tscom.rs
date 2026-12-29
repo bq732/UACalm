@@ -630,6 +630,9 @@ pub fn get_task_sd_info(name: &str, info: i32) -> Result<String, String> {
     connect(&svc)?;
     let folder = get_root_folder(&svc)?;
     let task = get_task(&folder, name)?;
+    security(&task, info)
+}
+pub fn security(task: &Dispatch, info: i32) -> Result<String, String> {
     let v = task
         .invoke("GetSecurityDescriptor", &[Variant::i4(info)])
         .map_err(|e| format!("GetSecurityDescriptor: {}", e))?;
@@ -676,14 +679,32 @@ fn number(obj: &Dispatch, key: &str) -> Result<i32, String> {
         .ok_or_else(|| format!("无法读取任务属性 {}", key))
 }
 pub const INVALID_ACTIONS: &str = "任务操作数量或触发器与预期不符";
-pub fn inspect(name: &str) -> Result<TaskInfo, String> {
-    let _g = co_init()?;
-    let svc = create_service()?;
-    connect(&svc)?;
-    let folder = get_root_folder(&svc)?;
-    let task = get_task(&folder, name)?;
-    let def = task.get_dispatch("Definition")?;
-    inspect_definition(&def)
+// One apartment and one scheduler connection per inspection pass. Drop
+// the COM object before releasing the apartment on the same worker.
+pub struct Reader {
+    folder: Dispatch,
+    _com: session_launcher::com::ComGuard,
+}
+impl Reader {
+    pub fn open() -> Result<Self, String> {
+        let guard = co_init()?;
+        let svc = create_service()?;
+        connect(&svc)?;
+        Ok(Self {
+            folder: get_root_folder(&svc)?,
+            _com: guard,
+        })
+    }
+    pub fn task(&self, name: &str) -> Result<Option<Dispatch>, String> {
+        match get_task(&self.folder, name) {
+            Ok(task) => Ok(Some(task)),
+            Err(e) if missing(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+pub fn inspect(task: &Dispatch) -> Result<TaskInfo, String> {
+    inspect_definition(&task.get_dispatch("Definition")?)
 }
 fn inspect_definition(def: &Dispatch) -> Result<TaskInfo, String> {
     let pri = def.get_dispatch("Principal")?;

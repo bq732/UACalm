@@ -3,6 +3,10 @@ use crate::store::ThemeMode as Mode;
 use egui::{Theme, Ui};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 
 impl Mode {
     fn next(self) -> Self {
@@ -27,16 +31,9 @@ impl Mode {
         }
     }
 }
-// DWMSBT_TRANSIENTWINDOW requests Desktop Acrylic across the viewport (the same system
-// backdrop Arke uses). The frame is deliberately NOT extended into the client area
-// (DwmExtendFrameIntoClientArea): with an extended frame DWM also paints its native caption
-// over the top of our custom caption, in the Windows accent color when "show accent color on
-// title bars" is enabled. The backdrop attribute alone works on the transparent window
-// surface that winit's with_transparent(true) creates.
-const DESKTOP_ACRYLIC: i32 = 3;
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmSetWindowAttribute(hwnd: isize, key: u32, value: &i32, size: u32) -> i32;
+fn set_dwm(hwnd: isize, attribute: i32, value: i32) -> bool {
+    // Both attributes use 32-bit values. The window owns the handle throughout this call.
+    unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&value as *const i32).cast(), 4) >= 0 }
 }
 #[repr(C)]
 struct Contrast {
@@ -78,12 +75,17 @@ fn preference(name: &str) -> Option<bool> {
     };
     (status == 0 && size == 4).then_some(value != 0)
 }
+fn transparency_enabled() -> bool {
+    preference("EnableTransparency").unwrap_or(true) && !high_contrast()
+}
+
 #[derive(Default)]
 pub struct Appearance {
     hwnd: isize,
     mode: Mode,
     last: Option<Instant>,
     applied: Option<(bool, bool)>,
+    pending_tint: Option<bool>,
     pub glass: bool,
     changed: bool,
 }
@@ -110,18 +112,46 @@ impl Appearance {
         }
         self.sync(ctx);
     }
-    fn palette_changed(&mut self, system_dark: bool, enabled: bool) -> bool {
-        let state = (self.mode.dark(system_dark), enabled);
-        self.applied.replace(state) != Some(state)
+    fn update_palette(&mut self, ctx: &egui::Context, system_dark: bool, enabled: bool) {
+        let dark = self.mode.dark(system_dark);
+        let previous = self.applied.replace((dark, enabled));
+        if previous.map(|p| p.0) != Some(dark) {
+            crate::theme::install(ctx, dark);
+            self.pending_tint = Some(dark);
+        }
+        // Preserve the backdrop across theme and focus changes. Recreating it
+        // exposes the window's default background while DWM switches materials.
+        if previous.map(|p| p.1) != Some(enabled) && self.hwnd != 0 {
+            self.glass =
+                enabled && set_dwm(self.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
+            if !self.glass {
+                set_dwm(self.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+            }
+        }
+    }
+    /// Keep the previous tint until the new software frame is ready for the blit.
+    pub fn before_present(&mut self) {
+        if let Some(dark) = self.pending_tint.take() {
+            set_dwm(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+        }
+    }
+    pub fn system_theme_changed(&mut self, ctx: &egui::Context, system_dark: bool) {
+        // The event carries the new theme before egui receives its next RawInput.
+        // Apply it now, even if we just polled the system preferences.
+        self.last = Some(Instant::now());
+        self.update_palette(ctx, system_dark, transparency_enabled());
+        // winit may already have applied the system tint to a fixed-theme window.
+        self.pending_tint = Some(self.mode.dark(system_dark));
+    }
+    pub fn settings_changed(&mut self) {
+        self.last = None;
     }
     pub fn sync(&mut self, ctx: &egui::Context) {
         if self.hwnd == 0 {
             return;
         }
-        // Theme/transparency changes are rare; re-check every 5 s instead of forcing a
-        // full software-rendered repaint every second while idle. Schedule from the last
-        // check (not from the last draw) so other repaint events cannot starve the poll.
-        let period = Duration::from_secs(5);
+        // Backstop for changes that don't generate a theme event, e.g. transparency.
+        let period = Duration::from_secs(60);
         if let Some(last) = self.last {
             let elapsed = last.elapsed();
             if elapsed < period {
@@ -135,30 +165,7 @@ impl Appearance {
             && preference("AppsUseLightTheme")
                 .map(|light| !light)
                 .unwrap_or_else(|| ctx.system_theme() == Some(Theme::Dark));
-        let dark = self.mode.dark(system_dark);
-        let enabled = preference("EnableTransparency").unwrap_or(true) && !high_contrast();
-        if !self.palette_changed(system_dark, enabled) {
-            return;
-        }
-        // Keep native window chrome and the acrylic tint in step with our selected palette.
-        use egui::viewport::SystemTheme;
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark {
-            SystemTheme::Dark
-        } else {
-            SystemTheme::Light
-        }));
-        crate::theme::install(ctx, dark);
-        // DWMWA_USE_IMMERSIVE_DARK_MODE and DWMWA_SYSTEMBACKDROP_TYPE.
-        // The handle belongs to this viewport for the lifetime of the app.
-        self.glass = unsafe {
-            DwmSetWindowAttribute(self.hwnd, 20, &(dark as i32), 4);
-            let ok = enabled && DwmSetWindowAttribute(self.hwnd, 38, &DESKTOP_ACRYLIC, 4) >= 0;
-            if !ok {
-                DwmSetWindowAttribute(self.hwnd, 38, &1, 4);
-            }
-            ok
-        };
-        ctx.request_repaint();
+        self.update_palette(ctx, system_dark, transparency_enabled());
     }
     pub fn controls(&mut self, ui: &mut Ui) -> egui::Response {
         let automatic = self.mode == Mode::Auto;
@@ -209,7 +216,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = Appearance::default();
         let pos = egui::pos2(28., 16.);
-        for expected in [Mode::Light, Mode::Dark, Mode::Auto] {
+        for expected in [Mode::Light, Mode::Dark, Mode::Auto]
+            .into_iter()
+            .cycle()
+            .take(120)
+        {
             for event in [
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -272,17 +283,54 @@ mod tests {
         }
     }
     #[test]
-    fn same_palette_does_not_reapply_native_theme() {
+    fn system_theme_event_updates_the_next_frame_even_after_a_recent_poll() {
+        let ctx = egui::Context::default();
         let mut state = Appearance::default();
-        assert!(state.palette_changed(false, true));
-        state.mode = Mode::Light;
-        assert!(!state.palette_changed(false, true));
-        state.mode = Mode::Dark;
-        assert!(state.palette_changed(true, true));
-        state.mode = Mode::Auto;
-        assert!(!state.palette_changed(true, true));
-        assert!(state.palette_changed(false, true));
-        assert!(state.palette_changed(false, false));
+        state.update_palette(&ctx, false, false);
+        state.last = Some(Instant::now());
+        for (mode, system_dark, expected_dark) in [
+            (Mode::Auto, true, true),
+            (Mode::Auto, false, false),
+            (Mode::Auto, true, true),
+            (Mode::Dark, false, true),
+            (Mode::Light, true, false),
+        ] {
+            state.apply_saved_mode(mode);
+            state.pending_tint = None;
+            state.system_theme_changed(&ctx, system_dark);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                assert_eq!(ui.visuals().dark_mode, expected_dark);
+            });
+            out.textures_delta.clear();
+            assert_eq!(state.pending_tint, Some(expected_dark));
+            assert!(!state.take_changed());
+        }
+    }
+
+    #[test]
+    fn same_palette_does_not_reapply_native_theme() {
+        let ctx = egui::Context::default();
+        let mut state = Appearance::default();
+        for (mode, system_dark, glass, tint) in [
+            (Mode::Auto, false, true, Some(false)),
+            (Mode::Light, false, true, None),
+            (Mode::Dark, true, true, Some(true)),
+            (Mode::Auto, true, true, None),
+            (Mode::Auto, false, true, Some(false)),
+            (Mode::Auto, false, false, None),
+        ] {
+            state.apply_saved_mode(mode);
+            state.update_palette(&ctx, system_dark, glass);
+            assert_eq!(state.pending_tint.take(), tint);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                assert_eq!(ui.visuals().dark_mode, mode.dark(system_dark));
+            });
+            assert!(!out.viewport_output.values().any(|v| v
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::SetTheme(_)))));
+            out.textures_delta.clear();
+        }
     }
     #[test]
     fn cycle_and_follow_windows() {

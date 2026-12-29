@@ -170,12 +170,10 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         return Err("请填写可提权用户（允许触发本记录的账户）".into());
     }
     let id = store::new_record_id(store);
-    let (helper_task_name, _) = store::task_names(&id);
-    let game_task = store::global_game_task();
     let helper_task = if standard {
         String::new()
     } else {
-        helper_task_name.clone()
+        store::helper_task_name(&id)
     };
     let launch_key = new_launch_key();
     let mut record = Record {
@@ -189,8 +187,8 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         admin_account: admin.clone(),
         admin_created_by_tool: if standard { false } else { req.create_new_admin },
         allowed_users: allowed_users.clone(),
-        helper_task: helper_task.clone(),
-        game_task: game_task.clone(),
+        helper_task,
+        game_task: store::global_game_task(),
         mode: if standard {
             "standard".to_string()
         } else {
@@ -293,7 +291,6 @@ pub fn create_record(store: &mut Store, req: CreateRequest) -> Result<Record, St
         }
         register_global_game_task()?;
         lock_global_game_task_acl()?;
-        apply_game_task_acl(&record)?;
         if !is_new && !standard {
             if let Some(edit) = req.policy.as_ref() {
                 undo.apply(&record, edit)?;
@@ -639,8 +636,7 @@ pub fn maintain(
             return Err("全局启动任务已不存在，请重新执行全面修复".into());
         }
     }
-    // A repair always observes Windows. Even interrupted older versions
-    // cannot replay stale per-record settings over this shared account.
+    // Repair reads the current Windows policy without replaying record settings.
     let interrupted_policy = rec.pending == "策略更新";
     if matches!(op, Repair | Rebuild) && !rec.standard() {
         if (rec.admin_created_by_tool || interrupted_policy)
@@ -683,24 +679,17 @@ pub fn maintain(
             return Ok("凭据已同步，请继续执行「全面修复」完成此前的操作".into());
         }
     }
-    if op == Rebuild {
-        if rec.standard() {
-            register_global_game_task()?;
-            lock_global_game_task_acl()?;
-        } else {
-            if !rec.admin_created_by_tool {
-                register_helper_task(&rec, password)?;
-                lock_task_acl(&rec.helper_task, &[])?;
-            }
-            register_global_game_task()?;
-            lock_global_game_task_acl()?;
-        }
-    }
     if matches!(op, Repair | Rebuild) {
-        if !rec.standard() && (op != Rebuild || rec.admin_created_by_tool) {
+        if !rec.standard() {
+            if op == Rebuild && !rec.admin_created_by_tool {
+                register_helper_task(&rec, password)?;
+            }
             lock_task_acl(&rec.helper_task, &[])?;
         }
-        apply_game_task_acl(&rec)?;
+        if op == Rebuild {
+            register_global_game_task()?;
+        }
+        lock_global_game_task_acl()?;
     }
     complete(store, rec)?;
     if interrupted_policy && matches!(op, Repair | Rebuild) {

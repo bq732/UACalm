@@ -93,6 +93,7 @@ impl App {
         };
         let rec = &self.store.records[index];
         let mut open = true;
+        let mut reload = false;
         let mut create = false;
         let mut cancel = false;
         egui::Window::new("添加桌面快捷方式")
@@ -110,7 +111,7 @@ impl App {
                     ui.label("选择要添加快捷方式的账户");
                     if ui.small_button("重新检查桌面").clicked() {
                         dlg.notice = None;
-                        dlg.reload(rec);
+                        reload = true;
                     }
                 });
                 ui.separator();
@@ -186,38 +187,55 @@ impl App {
         if !open || cancel {
             return;
         }
-        if create && dlg.ready() && !dlg.reload(rec) {
-            let mut lines = Vec::new();
-            let mut failed = 0;
-            for row in dlg.rows.iter_mut().filter(|r| r.selected) {
-                match ops::create_desktop_shortcut(rec, &dlg.rel, &row.user) {
-                    Ok(path) => {
-                        lines.push(format!("{} → {}", row.user, path.display()));
-                        row.selected = false;
-                        row.preview = Ok((path, true));
-                    }
-                    Err(e) => {
-                        lines.push(format!("{} 创建失败。{e}", row.user));
-                        failed += 1;
+        if !reload && !create {
+            self.shortcut_dialog = Some(dlg);
+            return;
+        }
+        let rec = rec.clone();
+        self.run_job("正在检查桌面快捷方式", move |_| {
+            let rec = &rec;
+            let changed = dlg.reload(rec);
+            let mut done = None;
+            if create && dlg.ready() && !changed {
+                let mut lines = Vec::new();
+                let mut failed = 0;
+                for row in dlg.rows.iter_mut().filter(|r| r.selected) {
+                    match ops::create_desktop_shortcut(rec, &dlg.rel, &row.user) {
+                        Ok(path) => {
+                            lines.push(format!("{} → {}", row.user, path.display()));
+                            row.selected = false;
+                            row.preview = Ok((path, true));
+                        }
+                        Err(e) => {
+                            lines.push(format!("{} 创建失败。{e}", row.user));
+                            failed += 1;
+                        }
                     }
                 }
+                if failed == 0 {
+                    done = Some(format!(
+                        "已创建 {} 个桌面快捷方式。\n{}",
+                        lines.len(),
+                        lines.join("\n")
+                    ));
+                } else {
+                    dlg.notice = Some(format!(
+                        "成功 {} 个，失败 {failed} 个。可重试失败项。\n{}",
+                        lines.len() - failed,
+                        lines.join("\n")
+                    ));
+                    dlg.overwrite = false;
+                }
             }
-            if failed == 0 {
-                self.notify(&format!(
-                    "已创建 {} 个桌面快捷方式。\n{}",
-                    lines.len(),
-                    lines.join("\n")
-                ));
-                return;
+
+            move |app: &mut App| {
+                if let Some(message) = done {
+                    app.notify(&message)
+                } else {
+                    app.shortcut_dialog = Some(dlg)
+                }
             }
-            dlg.notice = Some(format!(
-                "成功 {} 个，失败 {failed} 个。可重试失败项。\n{}",
-                lines.len() - failed,
-                lines.join("\n")
-            ));
-            dlg.overwrite = false;
-        }
-        self.shortcut_dialog = Some(dlg);
+        });
     }
 }
 

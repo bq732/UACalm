@@ -55,17 +55,11 @@ use session_launcher::win::*;
 
 const HELPER_NAME: &str = "LauncherHelper.exe";
 
-fn parse_payload(
-    positional: &[String],
-) -> Option<(RecordEntry, std::path::PathBuf, String, LaunchSpec)> {
-    // $(Arg0): "<record name>|<launch key>|<relative target>|<expanded exe>|<expanded workdir>"
-    // '|' cannot appear in record names or Windows paths, so the payload is unambiguous.
-    let parts: Vec<&str> = positional[0].split('|').collect();
+fn parse_payload(request: &str) -> Option<(RecordEntry, std::path::PathBuf, String, LaunchSpec)> {
+    // '|' cannot appear in record names or Windows paths.
+    let parts: Vec<&str> = request.split('|').collect();
     if parts.len() != 5 {
-        log(&format!(
-            "ERROR: malformed request payload '{}' (expected '<record name>|<launch key>|<relative target>|<expanded program path>|<expanded working dir>'; use SessionTrigger.exe)",
-            positional[0]
-        ));
+        log("ERROR: malformed request payload. Use SessionTrigger.exe.");
         return None;
     }
     let (name, key, rel_in, exe, workdir) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
@@ -108,54 +102,70 @@ fn parse_payload(
     Some((rec, target_path, rel, spec))
 }
 
+/// Accept only the global task's command line, with optional debug logging.
+fn task_args(args: &[OsString]) -> Option<(&str, bool)> {
+    let [admin, task, rest @ ..] = args else {
+        return None;
+    };
+    if !admin.eq_ignore_ascii_case("/admin") || !task.eq_ignore_ascii_case("/task") {
+        return None;
+    }
+    let (payload, debug) = match rest {
+        [payload] => (payload, false),
+        [flag, payload] | [payload, flag] if flag.eq_ignore_ascii_case("/debug") => (payload, true),
+        _ => return None,
+    };
+    let request = payload.to_str()?;
+    (!request.is_empty() && !request.starts_with(['/', '-'])).then_some((request, debug))
+}
+
+#[test]
+fn task_requires_both_flags_and_one_request() {
+    let parse = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        task_args(&args).map(|(request, debug)| (request.to_owned(), debug))
+    };
+    assert_eq!(
+        parse(&["/admin", "/task", "request"]),
+        Some(("request".into(), false))
+    );
+    for args in [
+        ["/ADMIN", "/TASK", "/debug", "request"],
+        ["/admin", "/task", "request", "/debug"],
+    ] {
+        assert_eq!(parse(&args), Some(("request".into(), true)));
+    }
+    for args in [
+        &["/admin", "request"][..],
+        &["/task", "request"],
+        &["/admin", "/task"],
+        &["/admin", "/task", "/debug"],
+        &["/admin", "/task", "/task", "request"],
+        &["/admin", "/task", "request", "extra"],
+        &["/admin", "/self", "request"],
+    ] {
+        assert!(parse(args).is_none(), "{args:?}");
+    }
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-
-    let mut admin = false;
-    let mut debug = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut bad: Option<String> = None;
-
-    for a in &args {
-        let s = a.to_string_lossy().into_owned();
-        if s.eq_ignore_ascii_case("/admin") {
-            admin = true;
-        } else if s.eq_ignore_ascii_case("/task") {
-            // token-host mode is the only supported /admin method; flag accepted for compatibility
-        } else if s.eq_ignore_ascii_case("/debug") {
-            debug = true;
-        } else if s.eq_ignore_ascii_case("/?")
-            || s.eq_ignore_ascii_case("-h")
-            || s.eq_ignore_ascii_case("--help")
-        {
-            print_usage(is_system());
-            return;
-        } else if s.starts_with('/') || s.starts_with('-') {
-            bad = Some(format!("unsupported option '{}'", s));
-            break;
-        } else {
-            positional.push(s);
-        }
-    }
-
-    init_logger(debug);
-
-    if let Some(msg) = bad {
-        log(&format!("ERROR: {}", msg));
+    if args.len() == 1
+        && ["/?", "-h", "--help"]
+            .iter()
+            .any(|flag| args[0].eq_ignore_ascii_case(flag))
+    {
         print_usage(is_system());
         return;
     }
-
-    // The target arrives as the single positional argument: SessionTrigger.exe passes the
-    // payload to IRegisteredTask::Run(Arg0) and Task Scheduler substitutes it for "$(Arg0)".
-    if positional.len() != 1 {
-        log(&format!(
-            "ERROR: exactly one request argument is required (got {}). Start via SessionTrigger.exe; task arguments must end with \"$(Arg0)\".",
-            positional.len()
-        ));
+    let Some((request, debug)) = task_args(&args) else {
+        init_logger(false);
+        log("ERROR: malformed task arguments. Expected /admin /task and one request.");
+        print_usage(is_system());
         return;
-    }
-    let Some((rec, target_path, rel, spec)) = parse_payload(&positional) else {
+    };
+    init_logger(debug);
+    let Some((rec, target_path, rel, spec)) = parse_payload(request) else {
         return;
     };
 
@@ -164,10 +174,6 @@ fn main() {
             "ERROR: not running as SYSTEM. This executable is only meant to be started by the '{}' scheduled task.",
             rec.game_task
         ));
-        return;
-    }
-    if !admin {
-        log("ERROR: /admin is required. Only the token-host mode (/admin /task) is supported.");
         return;
     }
     if rec.is_standard() {
@@ -216,7 +222,7 @@ fn main() {
         let mut rl_exe: Vec<u16> = exe.encode_wide().collect();
         rl_exe.push(0);
         let mut rl_cmd = join_args(&relaunch_args);
-        match spawn_in_session_as_system(Some(&rl_exe), &mut rl_cmd, active, CREATE_NO_WINDOW) {
+        match relaunch_in_session(&rl_exe, &mut rl_cmd, active) {
             Ok(pid) => log(&format!(
                 "Relaunched as SYSTEM inside active session {}. PID={}",
                 active, pid
@@ -229,12 +235,7 @@ fn main() {
         return;
     }
 
-    match launch_elevated(
-        &spec,
-        Some(rec.admin_account.as_str()),
-        &rec.helper_task,
-        active,
-    ) {
+    match launch_elevated(&spec, &rec.admin_account, &rec.helper_task, active) {
         Ok(pid) => log(&format!(
             "Launched ELEVATED as the token-host account. PID={}",
             pid
@@ -312,8 +313,54 @@ fn inspect_helper(pid: u32) -> Result<HelperToken, String> {
     }
 }
 
-/// Poll for an elevated, non-SYSTEM LauncherHelper.exe for up to `timeout`.
-fn wait_for_helper(filter: Option<&str>, timeout: Duration) -> Option<Helper> {
+// LauncherHelper already appends a startup event to the shared runtime log.
+// Watch before Run so a fast start cannot fall in a check/subscribe gap.
+// This is a wake-up hint only: never read a PID or identity from the log.
+struct RuntimeChange(HANDLE);
+#[link(name = "kernel32")]
+extern "system" {
+    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> HANDLE;
+    fn FindNextChangeNotification(change: HANDLE) -> i32;
+    fn FindCloseChangeNotification(change: HANDLE) -> i32;
+}
+impl Drop for RuntimeChange {
+    fn drop(&mut self) {
+        unsafe { FindCloseChangeNotification(self.0); }
+    }
+}
+impl RuntimeChange {
+    fn subscribe(dir: &std::path::Path) -> Option<Self> {
+        let path = dir.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, 0x19) };
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then(|| Self(handle))
+    }
+    fn wait(&self, remaining: Duration) -> Result<bool, ()> {
+        let ms = remaining.as_millis().clamp(1, 500) as u32;
+        match unsafe { WaitForSingleObject(self.0, ms) } {
+            0 if unsafe { FindNextChangeNotification(self.0) } != 0 => Ok(true),
+            258 => Ok(false),
+            _ => Err(()),
+        }
+    }
+}
+
+#[test]
+fn runtime_change_wakes_on_log_append() {
+    let dir = std::env::temp_dir().join(format!("runtime-wake-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.log");
+    std::fs::write(&path, b"start").unwrap();
+    let watch = RuntimeChange::subscribe(&dir).unwrap();
+    for _ in 0..2 {
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b".").unwrap();
+        assert_eq!(watch.wait(Duration::from_millis(500)), Ok(true));
+    }
+    drop(watch);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+fn wait_for_helper(account: &str, timeout: Duration, mut changes: Option<RuntimeChange>) -> Option<Helper> {
     let deadline = Instant::now() + timeout;
     let mut skipped: Vec<u32> = Vec::new();
 
@@ -324,18 +371,16 @@ fn wait_for_helper(filter: Option<&str>, timeout: Duration) -> Option<Helper> {
             }
             match inspect_helper(p.pid) {
                 Ok(ht) => {
-                    if let Some(f) = filter {
-                        if !ht.account.eq_ignore_ascii_case(f) {
-                            if !skipped.contains(&p.pid) {
-                                skipped.push(p.pid);
-                                log(&format!(
-                                    "Skipping LauncherHelper.exe pid={}: account '{}' does not match records.json admin_account '{}'",
-                                    p.pid, ht.account, f
-                                ));
-                            }
-                            unsafe { CloseHandle(ht.token) };
-                            continue;
+                    if !ht.account.eq_ignore_ascii_case(account) {
+                        if !skipped.contains(&p.pid) {
+                            skipped.push(p.pid);
+                            log(&format!(
+                                "Skipping LauncherHelper.exe pid={}: account '{}' does not match records.json admin_account '{}'",
+                                p.pid, ht.account, account
+                            ));
                         }
+                        unsafe { CloseHandle(ht.token) };
+                        continue;
                     }
                     return Some(Helper {
                         pid: p.pid,
@@ -357,7 +402,14 @@ fn wait_for_helper(filter: Option<&str>, timeout: Duration) -> Option<Helper> {
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(watch) = &changes {
+            if watch.wait(remaining).is_err() {
+                changes = None;
+            }
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
     }
 }
 
@@ -367,7 +419,7 @@ fn wait_for_helper(filter: Option<&str>, timeout: Duration) -> Option<Helper> {
 
 fn launch_elevated(
     spec: &LaunchSpec,
-    user_filter: Option<&str>,
+    admin_account: &str,
     helper_task: &str,
     session: u32,
 ) -> Result<u32, String> {
@@ -375,9 +427,10 @@ fn launch_elevated(
     log(&format!("Target session: {}", session));
 
     // Trigger the helper task on demand (it has no trigger). The helper lives only ~3 s,
-    // so poll immediately and retrigger once if it was not caught within the first window.
+    // so check immediately, then wait for changes with a bounded fallback.
     let mut helper = None;
     for attempt in 0..2 {
+        let changes = RuntimeChange::subscribe(&exe_dir());
         match run_scheduled_task(helper_task) {
             Ok(()) => log(&format!(
                 "Triggered helper task '{}' (attempt {})",
@@ -394,7 +447,7 @@ fn launch_elevated(
         } else {
             Duration::from_secs(6)
         };
-        if let Some(h) = wait_for_helper(user_filter, wait) {
+        if let Some(h) = wait_for_helper(admin_account, wait, changes) {
             helper = Some(h);
             break;
         }
@@ -767,15 +820,10 @@ fn patch_handle(handle: HANDLE, name: &str, user_sid: &str, mask: &str) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// SYSTEM launch into a session (used for: plain SYSTEM mode + self-relaunch)
+// Relaunch this executable in the active session.
 // ---------------------------------------------------------------------------
 
-fn spawn_in_session_as_system(
-    app: Option<&[u16]>,
-    cmdline: &mut [u16],
-    session: u32,
-    extra_flags: u32,
-) -> Result<u32, String> {
+fn relaunch_in_session(app: &[u16], cmdline: &mut [u16], session: u32) -> Result<u32, String> {
     if session == u32::MAX {
         return Err("no active console session".to_string());
     }
@@ -838,19 +886,15 @@ fn spawn_in_session_as_system(
     si.cb = size_of::<STARTUPINFOW>() as u32;
     si.lpDesktop = desktop.as_ptr() as LPWSTR;
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
-    let app_ptr = match app {
-        Some(a) => a.as_ptr(),
-        None => std::ptr::null(),
-    };
     let ok = unsafe {
         CreateProcessAsUserW(
             dup,
-            app_ptr,
+            app.as_ptr(),
             cmdline.as_mut_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
-            CREATE_UNICODE_ENVIRONMENT | extra_flags,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             env,
             std::ptr::null(),
             &si,

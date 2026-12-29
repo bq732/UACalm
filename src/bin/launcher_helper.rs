@@ -19,7 +19,7 @@ use session_launcher::win::Sleep;
 use std::io::Write;
 
 /// How long the helper stays alive after starting; must outlast SessionLauncher's
-/// trigger -> poll -> DuplicateTokenEx window.
+/// trigger -> notification -> DuplicateTokenEx window.
 const LIFETIME_MS: u32 = 3_000;
 
 fn main() {

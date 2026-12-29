@@ -29,6 +29,10 @@ pub struct Palette {
 pub fn colors(dark: bool) -> Palette {
     let rgb = C::from_rgb;
     let glass = C::from_rgba_unmultiplied;
+    // Frame, content pane, then cards. The accumulated opacities are 48%, 83% and 93%.
+    let base = |r, g, b| glass(r, g, b, 122);
+    let pane = |r, g, b| glass(r, g, b, 170);
+    let card = |r, g, b| glass(r, g, b, 150);
     if dark {
         Palette {
             ink: rgb(248, 248, 250),
@@ -40,17 +44,10 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(19, 20, 22),
             line: glass(255, 255, 255, 29),
             tint: rgb(41, 69, 88),
-            // Match the light theme's card: the frame stays translucent (~0.60) while the
-            // card is nearly solid on top (~0.93 combined over frame + pane), so cards never
-            // read as transparent as the surrounding Acrylic frame.
-            card: glass(44, 45, 48, 198),
-            control: rgb(56, 58, 62),
-            // Layers tuned like Arke's Acrylic material: the frame (sidebar + caption) is
-            // the base layer at ~0.60 opacity; the content pane adds ~0.20 more on top
-            // (combined ~0.68), so the blurred desktop stays faintly visible through both.
-            // Colours follow Arke's near-black dark theme (ground #101012, paper #1e1f22).
-            pane: glass(34, 34, 36, 52),
-            base: glass(16, 16, 18, 153),
+            base: base(10, 11, 14),
+            pane: pane(51, 52, 56),
+            card: card(67, 69, 74),
+            control: rgb(71, 73, 79),
             good: rgb(34, 65, 54),
         }
     } else {
@@ -64,11 +61,10 @@ pub fn colors(dark: bool) -> Palette {
             bg: rgb(235, 240, 247),
             line: glass(17, 31, 47, 32),
             tint: rgb(218, 236, 252),
-            card: glass(255, 255, 255, 150),
+            base: base(236, 242, 250),
+            pane: pane(248, 250, 254),
+            card: card(255, 255, 255),
             control: rgb(252, 253, 255),
-            // Same Acrylic layering as the dark theme: frame ~0.48, content ~0.83 combined.
-            pane: glass(248, 250, 254, 170),
-            base: glass(236, 242, 250, 122),
             good: rgb(216, 244, 228),
         }
     }
@@ -78,6 +74,9 @@ pub fn palette(ui: &Ui) -> Palette {
 }
 pub fn install(ctx: &egui::Context, dark: bool) {
     let c = colors(dark);
+    // Our caption is painted by egui. egui-winit's SetTheme would force a pair of
+    // native activation messages to refresh a title bar this window doesn't use.
+    ctx.options_mut(|o| o.sync_window_theme = false);
     ctx.set_theme(if dark {
         egui::Theme::Dark
     } else {

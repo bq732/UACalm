@@ -12,11 +12,10 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    #[cfg(test)]
-    pub fn pixels(&self) -> &[[u8; 4]] {
-        &self.pixels
+    // Reuse the older DIB for the next render without copying a full frame.
+    pub fn exchange(&mut self, other: &mut Vec<[u8; 4]>) {
+        std::mem::swap(&mut self.pixels, other);
     }
-
     pub fn render(
         &mut self,
         size: [usize; 2],

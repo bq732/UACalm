@@ -4,8 +4,9 @@
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     ptr::null_mut,
+    sync::mpsc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -33,9 +34,6 @@ struct FileInfo {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetFileInformationByHandle(h: win::HANDLE, info: *mut FileInfo) -> i32;
-    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> win::HANDLE;
-    fn FindNextChangeNotification(h: win::HANDLE) -> i32;
-    fn FindCloseChangeNotification(h: win::HANDLE) -> i32;
 }
 
 fn trusted(sid: &str) -> bool {
@@ -311,7 +309,7 @@ fn visit(dir: &Path, report: &mut Report, stop: &AtomicBool, depth: u32) -> Resu
     Ok(())
 }
 
-fn dedicated(root: &Path) -> bool {
+pub(crate) fn dedicated(root: &Path) -> bool {
     let s = util::display_path(root).to_lowercase();
     if !s.as_bytes().get(1..3).is_some_and(|b| b == b":\\") || root.parent().is_none() {
         return false;
@@ -336,217 +334,169 @@ fn dedicated(root: &Path) -> bool {
         Some("users" | "windows" | "program files" | "program files (x86)" | "programdata")
     )
 }
-fn scan(root: &Path, stop: &AtomicBool) -> Report {
+use crate::{changes::Changes, desktop::Wake};
+use std::collections::BTreeSet;
+
+// Only enter a changed subtree after pinning the complete chain from the
+// installation root. Fall back to a guarded tree walk on an uncertain parent.
+fn targeted(
+    root: &Path,
+    relative: &Path,
+    report: &mut Report,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    use std::path::Component;
+    if relative.as_os_str().eq_ignore_ascii_case("records.lock") {
+        return Ok(());
+    }
+    let mut path = root.to_owned();
+    let mut chain = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            return Err("无效的变更路径".into());
+        };
+        if chain.len() >= 96 {
+            return Err("目录层级过深".into());
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        chain.push(pin(&path, true, false)?);
+        util::verify_admin_only_dir(&path)?;
+        path.push(part);
+    }
+    if chain.is_empty() {
+        return Err("缺少变更路径".into());
+    }
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(m) if m.is_dir() => visit(&path, report, stop, chain.len() as u32),
+        Ok(_) => check_file(&path, report),
+    }
+}
+
+fn scan(root: &Path, paths: BTreeSet<PathBuf>, stop: &AtomicBool) -> (bool, Report) {
     let mut report = Report::default();
-    // Needed to re-own files moved into the admin-only tree by a personal account.
     let _ = enable_privilege("SeRestorePrivilege");
     let _ = enable_privilege("SeTakeOwnershipPrivilege");
     if !dedicated(root) {
         report
             .issues
             .push("请在独立的本地应用目录运行管理端。系统目录和共享根目录不自动调整权限。".into());
-    } else if let Err(e) = visit(root, &mut report, stop, 0) {
-        report.issues.push(format!("{} · {e}", root.display()));
+    } else {
+        if !paths.is_empty()
+            && paths
+                .iter()
+                .all(|p| targeted(root, p, &mut report, stop).is_ok())
+            && report.issues.is_empty()
+        {
+            return (false, report);
+        }
+        report.issues.clear();
+        if let Err(e) = visit(root, &mut report, stop, 0) {
+            report.issues.push(format!("{} · {e}", root.display()));
+        }
     }
     report.issues.sort();
-    report
+    (true, report)
 }
 
-struct Subscription(isize);
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        unsafe {
-            FindCloseChangeNotification(self.0 as win::HANDLE);
-        }
-    }
+struct Scan {
+    stop: Arc<AtomicBool>,
+    result: mpsc::Receiver<(bool, Report)>,
+    worker: JoinHandle<()>,
 }
-impl Subscription {
-    fn new(root: &Path) -> Option<Self> {
-        let w: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
-        // File and directory names, attributes, size, last write and security.
-        let h = unsafe { FindFirstChangeNotificationW(w.as_ptr(), 1, 0x11f) };
-        (h != win::INVALID_HANDLE_VALUE && !h.is_null()).then(|| Self(h as isize))
-    }
-    fn changed(&self) -> Result<bool, ()> {
-        let h = self.0 as win::HANDLE;
-        unsafe {
-            match win::WaitForSingleObject(h, 200) {
-                0 if FindNextChangeNotification(h) != 0 => Ok(true),
-                258 => Ok(false),
-                _ => Err(()),
-            }
-        }
-    }
-}
-// Block off the UI thread. A burst wakes egui once, including when the mouse is idle.
-fn listen(sub: Subscription, stop: Arc<AtomicBool>, dirty: Arc<AtomicBool>, ctx: egui::Context) {
-    while !stop.load(Ordering::Acquire) {
-        match sub.changed() {
-            Ok(false) => continue,
-            Err(()) => break,
-            Ok(true) => {
-                if !dirty.swap(true, Ordering::AcqRel) {
-                    ctx.request_repaint();
-                }
-            }
-        }
-    }
-    ctx.request_repaint();
-}
-
 #[derive(Default)]
 pub struct Watch {
-    monitor: Option<JoinHandle<()>>,
-    job: Option<JoinHandle<Report>>,
-    finished: Option<Report>,
-    scan_stop: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    dirty: Arc<AtomicBool>,
-    batch: Option<Instant>,
-    next_poll: Option<Instant>,
-    next_scan: Option<Instant>,
-    rescan: bool,
+    job: Option<Scan>,
+    pending: Changes,
     previous: Vec<String>,
+    last: Option<Instant>,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.scan_stop.store(true, Ordering::Release);
-        // Only the permission worker writes. Let the read-only waiter exit on timeout.
-        if let Some(job) = self.job.take() {
-            let _ = job.join();
+        if let Some(worker) = self.pause() {
+            let _ = worker.join();
         }
     }
 }
 impl Watch {
-    fn events(&mut self, root: &Path, ctx: &egui::Context) -> bool {
-        let now = Instant::now();
-        if self.monitor.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.monitor = None;
-            self.next_poll = None;
+    // Transfer the wait to the write worker. It must observe all directory
+    // handles released before modifying the installation.
+    pub fn pause(&mut self) -> Option<JoinHandle<()>> {
+        let job = self.job.take()?;
+        job.stop.store(true, Ordering::Release);
+        self.pending.all();
+        Some(job.worker)
+    }
+    pub fn queue(&mut self, change: &Changes) {
+        if change.full {
+            self.pending.all()
+        } else if !change.paths.is_empty() {
+            self.pending.merge(Changes {
+                paths: change.paths.clone(),
+                ..Default::default()
+            });
         }
-        let periodic = self.next_poll.is_none_or(|t| now >= t);
-        if periodic {
-            if self.monitor.is_none() && dedicated(root) {
-                if let Some(sub) = Subscription::new(root) {
-                    let (stop, dirty, ctx) = (self.stop.clone(), self.dirty.clone(), ctx.clone());
-                    self.monitor = std::thread::Builder::new()
-                        .name("directory-watch".into())
-                        .spawn(move || listen(sub, stop, dirty, ctx))
-                        .ok();
+    }
+    pub fn due(&self) -> Option<Instant> {
+        (self.job.is_none() && !self.pending.empty()).then(|| {
+            self.last
+                .map_or_else(Instant::now, |t| t + Duration::from_millis(45))
+        })
+    }
+    pub fn poll(&mut self, wake: &Wake) -> Option<Report> {
+        let mut finished = None;
+        if let Some(job) = &self.job {
+            let (full, mut report) = match job.result.try_recv() {
+                Ok(v) => v,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(_) => (
+                    true,
+                    Report {
+                        changed: 0,
+                        issues_changed: true,
+                        issues: vec!["权限检查中断，将自动重试。".into()],
+                    },
+                ),
+            };
+            self.job = None;
+            if full {
+                if report.issues != self.previous {
+                    report.issues_changed = true;
+                    self.previous = report.issues.clone()
+                } else {
+                    report.issues.clear()
                 }
+            } else if !self.previous.is_empty() {
+                self.pending.all();
             }
-            let interval = if self.monitor.is_some() { 10 } else { 2 };
-            self.next_poll = Some(now + Duration::from_secs(interval));
-        }
-        if self.dirty.load(Ordering::Acquire) {
-            let until = *self.batch.get_or_insert(now + Duration::from_millis(65));
-            if now >= until {
-                self.batch = None;
-                self.dirty.swap(false, Ordering::AcqRel);
-                self.rescan = true;
-                return true;
+            if report.changed != 0 || report.issues_changed {
+                finished = Some(report)
             }
-            ctx.request_repaint_after(until - now);
         }
-        ctx.request_repaint_after(self.next_poll.unwrap().saturating_duration_since(now));
-        periodic
+        if self.due().is_some_and(|t| Instant::now() >= t) {
+            let changes = std::mem::take(&mut self.pending);
+            let root = store::root();
+            let stop = Arc::<AtomicBool>::default();
+            let cancelled = stop.clone();
+            let wake = wake.clone();
+            let (tx, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let report = scan(&root, changes.paths, &cancelled);
+                let _ = tx.send(report);
+                wake.send();
+            });
+            self.last = Some(Instant::now());
+            self.job = Some(Scan {
+                stop,
+                result,
+                worker,
+            });
+        }
+        finished
     }
-
-    fn collect_scan(&mut self) {
-        if let Some(job) = self.job.take() {
-            self.finished = Some(job.join().unwrap_or_else(|_| Report {
-                changed: 0,
-                issues_changed: true,
-                issues: vec!["权限检查中断，将自动重试。".into()],
-            }));
-        }
-    }
-    // The scan pins ancestor directories against renames. Stop after the current
-    // file before writing, without interrupting the read-only change listener.
-    pub fn release_directories(&mut self) {
-        if self.job.is_some() {
-            self.scan_stop.store(true, Ordering::Release);
-            self.collect_scan();
-            self.scan_stop = Arc::default();
-            self.rescan = true;
-        }
-    }
-    // One shared trigger for targets and health, independent of the duration of the ACL pass.
-    pub fn poll(&mut self, ctx: &egui::Context) -> (bool, Option<Report>) {
-        let root = store::root();
-        let changed = self.events(&root, ctx);
-        if self.job.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.collect_scan();
-        }
-        let report = if let Some(mut report) = self.finished.take() {
-            if report.issues == self.previous {
-                report.issues.clear();
-            } else {
-                report.issues_changed = true;
-                self.previous = report.issues.clone();
-            }
-            Some(report)
-        } else {
-            None
-        };
-        if self.job.is_none() && (self.rescan || self.next_scan.is_none_or(|t| Instant::now() >= t)) {
-            self.rescan = false;
-            self.next_scan = Some(
-                Instant::now() + Duration::from_secs(if self.monitor.is_some() { 60 } else { 2 }),
-            );
-            let ctx = ctx.clone();
-            let stop = self.scan_stop.clone();
-            self.job = Some(std::thread::spawn(move || {
-                let report = scan(&root, &stop);
-                ctx.request_repaint();
-                report
-            }));
-        }
-        (changed, report)
-    }
-}
-
-#[test]
-fn recursive_events_arrive_before_fallback() {
-    let root = std::env::var_os("TEMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("watch-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    let nested = root.join("一级").join("二级");
-    fs::create_dir_all(&nested).unwrap();
-    let ctx = egui::Context::default();
-    let mut watch = Watch::default();
-    assert!(watch.events(&root, &ctx));
-    assert!(watch.monitor.is_some());
-    let p = nested.join("test.exe");
-    let outside = root.with_extension("source");
-    fs::write(&outside, "moved").unwrap();
-    let mut wait = || {
-        let start = Instant::now();
-        while !watch.events(&root, &ctx) {
-            assert!(start.elapsed() < Duration::from_millis(950));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(watch.monitor.is_some());
-        assert!(start.elapsed() >= Duration::from_millis(60));
-        println!("watch_delay={}ms", start.elapsed().as_millis());
-    };
-    fs::rename(&outside, &p).unwrap();
-    wait();
-    assert_eq!(util::list_targets_in(&root), [r"一级\二级\test.exe"]);
-    fs::write(&p, "other").unwrap();
-    wait();
-    fs::rename(&p, &outside).unwrap();
-    wait();
-    assert!(util::list_targets_in(&root).is_empty());
-    fs::remove_file(outside).unwrap();
-    watch.stop.store(true, Ordering::Release);
-    watch.monitor.take().unwrap().join().unwrap();
-    fs::remove_dir(&nested).unwrap();
-    fs::remove_dir(nested.parent().unwrap()).unwrap();
-    fs::remove_dir(&root).unwrap();
 }
 
 #[test]
@@ -579,14 +529,14 @@ fn sandbox_file_permissions() {
     assert!(owner);
     assert!(changed);
     util::verify_admin_only_file(&path).unwrap();
-    let report = scan(&root, &AtomicBool::new(false));
+    let report = scan(&root, BTreeSet::new(), &AtomicBool::new(false)).1;
     assert_eq!(report.changed, 3, "{:?}", report.issues);
-    let second = scan(&root, &AtomicBool::new(false));
+    let second = scan(&root, BTreeSet::new(), &AtomicBool::new(false)).1;
     assert_eq!(second.changed, 0);
     assert_eq!(second.issues.len(), 2, "{:?}", second.issues);
     assert!(second.issues.iter().any(|s| s.contains("same.dll")));
     assert!(second.issues.iter().any(|s| s.contains("outside-junction")));
-    let rec:Record=serde_json::from_str(r#"{"id":"r01","name":"目录测试","admin_account":"Fixture","helper_task":"Elevate-r01-Helper","game_task":"Elevate-r01-Game"}"#).unwrap();
+    let rec = store::test_record("r01", "目录测试", "Fixture");
     let issue = verify_target(&rec, "external.lnk").unwrap_err();
     assert!(
         issue.contains("target rejected") && issue.contains("outside.exe"),

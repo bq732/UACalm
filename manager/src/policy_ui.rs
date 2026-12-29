@@ -69,6 +69,10 @@ impl Panel {
             }
         }
     }
+    pub fn invalidate(&mut self) {
+        self.requested = None;
+        self.job = None;
+    }
     fn tick(&mut self, ctx: &egui::Context) {
         if let Some(until) = self.settle_until {
             let remaining = until.saturating_duration_since(Instant::now());
@@ -87,9 +91,12 @@ impl Panel {
             self.job = None;
             self.accept(result);
         }
-        let interval = Duration::from_secs(4);
-        ctx.request_repaint_after(interval);
-        if self.requested.is_some_and(|t| t.elapsed() < interval) {
+        let interval = Duration::from_secs(30);
+        if let Some(delay) = self
+            .requested
+            .and_then(|t| interval.checked_sub(t.elapsed()))
+        {
+            ctx.request_repaint_after(delay);
             return;
         }
         self.requested = Some(Instant::now());

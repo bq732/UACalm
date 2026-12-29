@@ -1,6 +1,10 @@
 use super::*;
 // A failed query must never be interpreted as a missing or outdated definition.
-fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String> {
+fn definition_issue(
+    rec: &Record,
+    helper: bool,
+    task: Option<&tscom::Dispatch>,
+) -> Result<Option<String>, String> {
     let runtime = store::runtime_root();
     let global_task = store::global_game_task();
     let (name, exe, args, logon, expected): (&str, &str, String, i32, &str) = if helper {
@@ -20,10 +24,10 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
             "S-1-5-18",
         )
     };
-    if !tscom::task_exists(name)? {
+    let Some(task) = task else {
         return Ok(Some(format!("{name} 不存在")));
-    }
-    let info = match tscom::inspect(name) {
+    };
+    let info = match tscom::inspect(task) {
         Err(e) if e == tscom::INVALID_ACTIONS => return Ok(Some(e)),
         other => other?,
     };
@@ -51,9 +55,11 @@ fn definition_issue(rec: &Record, helper: bool) -> Result<Option<String>, String
     Ok(None)
 }
 pub fn repair_plan(rec: &Record) -> Result<Maintenance, String> {
+    let reader = tscom::Reader::open()?;
     let mut rebuild = rec.pending == "任务重建";
     if rec.is_password() {
-        if let Some(reason) = definition_issue(rec, true)? {
+        if let Some(reason) = definition_issue(rec, true, reader.task(&rec.helper_task)?.as_ref())?
+        {
             if rec.admin_created_by_tool {
                 return Err(format!(
                     "凭据任务异常。{reason}。请核实账户及任务归属后单独确认轮换专用账户密码。"
@@ -62,28 +68,44 @@ pub fn repair_plan(rec: &Record) -> Result<Maintenance, String> {
             rebuild = true;
         }
     }
-    let issue = definition_issue(rec, false)?;
+    let issue = definition_issue(
+        rec,
+        false,
+        reader.task(&store::global_game_task())?.as_ref(),
+    )?;
     Ok(if rebuild || issue.is_some() {
         Maintenance::Rebuild
     } else {
         Maintenance::Repair
     })
 }
-fn task_checks(rec: &Record, helper: bool) -> Result<(), String> {
-    if let Some(e) = definition_issue(rec, helper)? {
-        return Err(e);
-    }
+fn task_checks(
+    reader: &Result<tscom::Reader, String>,
+    rec: &Record,
+    helper: bool,
+) -> Result<(), String> {
     let name = if helper {
         &rec.helper_task
     } else {
         &rec.game_task
     };
+    if !helper && *name != store::global_game_task() {
+        return Err("全局任务名称不符".into());
+    }
+    let task = reader
+        .as_ref()
+        .map_err(Clone::clone)?
+        .task(name)?
+        .ok_or_else(|| format!("{name} 不存在"))?;
+    if let Some(e) = definition_issue(rec, helper, Some(&task))? {
+        return Err(e);
+    }
     let run_sids: Vec<String> = if helper {
         Vec::new()
     } else {
         vec![session_launcher::record::AUTHENTICATED_USERS_SID.to_string()]
     };
-    let sd = tscom::get_task_sd_full(name)?;
+    let sd = tscom::security(&task, 7)?;
     let mut issues = sddl::check_task_locked(&sd, &run_sids);
     issues.extend(sddl::task_owner_issue(&sd));
     if !issues.is_empty() {
@@ -137,7 +159,10 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     // this record's capability key file
     let key_file = record.key_path();
     if key_file.is_file() {
-        match (util::verify_key_file(&key_file, &record.allowed_sids), std::fs::read_to_string(&key_file)) {
+        match (
+            util::verify_key_file(&key_file, &record.allowed_sids),
+            std::fs::read_to_string(&key_file),
+        ) {
             (Ok(()), Ok(text)) => match util::parse_key_file(&text) {
                 Ok(kf) => {
                     let same = kf.key == record.launch_key && kf.task == record.game_task;
@@ -177,14 +202,18 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     if record.standard() {
         push(
             true,
-            "自动提权模式：管理员登录时使用其现有完整令牌；标准用户使用一次性 S4U 管理员令牌".into(),
+            "自动提权模式：管理员登录时使用其现有完整令牌；标准用户使用一次性 S4U 管理员令牌"
+                .into(),
         );
         let sids = identity::users(&record.allowed_users);
         match sids {
             Ok(list) if list == record.allowed_sids => {
                 push(true, "可提权用户 SID 与名单一致".into())
             }
-            Ok(_) => push(false, "可提权用户的 SID 已变化，请重新保存或撤销授权".into()),
+            Ok(_) => push(
+                false,
+                "可提权用户的 SID 已变化，请重新保存或撤销授权".into(),
+            ),
             Err(e) => push(false, format!("可提权用户异常：{}", e)),
         }
     } else {
@@ -245,15 +274,16 @@ pub fn verify_record(record: &Record) -> Vec<CheckLine> {
     if !record.pending.is_empty() {
         push(false, format!("{}尚未完成", record.pending))
     }
+    let reader = tscom::Reader::open();
     if record.is_password() {
         for (helper, label) in [(true, "凭据任务"), (false, "全局 SYSTEM 任务")] {
-            match task_checks(record, helper) {
+            match task_checks(&reader, record, helper) {
                 Ok(()) => push(true, format!("{}身份、操作、触发器与权限正常", label)),
                 Err(e) => push(false, format!("{}异常：{}", label, e)),
             }
         }
     } else {
-        match task_checks(record, false) {
+        match task_checks(&reader, record, false) {
             Ok(()) => push(true, "全局 SYSTEM 任务身份、操作、触发器与权限正常".into()),
             Err(e) => push(false, format!("全局 SYSTEM 任务异常：{}", e)),
         }

@@ -20,17 +20,22 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub use session_launcher::record::name_error;
-use session_launcher::record::{global_game_task_for, key_path as record_key_path, valid_launch_key, KEY_DIR};
+pub use session_launcher::record::{helper_task_name, name_error};
+use session_launcher::record::{
+    global_game_task_for, key_path as record_key_path, valid_launch_key, KEY_DIR, STORE_FORMAT,
+};
 
 /// Directory containing the running manager executable (verbatim prefix stripped).
 pub fn root() -> PathBuf {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .expect("无法确定程序目录，已停止");
-    PathBuf::from(session_launcher::util::display_path(&dir))
+    static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let dir = DIRECTORY.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .expect("无法确定程序目录，已停止")
+    });
+    PathBuf::from(session_launcher::util::display_path(dir))
 }
 /// This installation's global SYSTEM task name (`Elevate-Game-<hash of program dir>`).
 /// Per-installation so multiple deployments on one computer do not share or overwrite
@@ -64,43 +69,28 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rename_to: String,
     pub admin_account: String,
-    #[serde(default)]
     pub admin_sid: String,
-    #[serde(default)]
     pub allowed_sids: Vec<String>,
-    #[serde(default)]
     pub pending: String,
-    #[serde(default)]
     pub remove_profile: bool,
 
-    #[serde(default)]
     pub admin_created_by_tool: bool,
-    #[serde(default)]
     pub allowed_users: Vec<String>,
     // Account-wide Windows settings are never loaded from or written to a record.
-    // Old fields are ignored by serde when opening existing manifests.
     pub helper_task: String,
     pub game_task: String,
     /// "password" (dedicated admin account, credential helper task + global SYSTEM task)
     /// or "standard" (automatic elevation: global SYSTEM task; an administrator's existing
     /// elevated token is used when available, otherwise a one-off S4U admin token).
-    #[serde(default = "default_mode")]
     pub mode: String,
-    #[serde(default)]
     pub created_at: String,
     /// Per-record random launch key (64 hex chars) stored in the private records.json and
     /// mirrored into runtime\keys\<name>.key (readable only by allowed users + admin/SYSTEM).
-    #[serde(default)]
     pub launch_key: String,
 }
 
-fn default_mode() -> String {
-    "password".to_string()
-}
-
 impl Record {
-    /// Keep the interrupted operation inside the journal marker. Older managers
-    /// reject unknown markers instead of silently forgetting a second operation.
+    /// Remember which interrupted operation to resume after a password rotation.
     pub fn rotation_resume(&self) -> Option<&str> {
         match self.pending.as_str() {
             "密码轮换" => Some(""),
@@ -132,9 +122,6 @@ impl Record {
     /// This record's capability key file (`runtime\keys\<记录名>.key`).
     pub fn key_path(&self) -> PathBuf {
         key_path(&self.name)
-    }
-    pub fn target_dir(&self) -> PathBuf {
-        self.record_dir()
     }
 }
 
@@ -177,13 +164,10 @@ pub struct Store {
     pub loaded: Option<String>,
 }
 
-// The split layout must never be opened as an ID-based target tree.
-const FORMAT: u32 = 3;
-
 impl Default for Store {
     fn default() -> Self {
         Store {
-            version: FORMAT,
+            version: STORE_FORMAT,
             theme: ThemeMode::Auto,
             records: Vec::new(),
             loaded: None,
@@ -230,6 +214,8 @@ impl Store {
             return Ok(());
         }
         self.validate()?;
+        crate::ops::check_layout()?;
+        self.check_unchanged()?;
         let mut json: serde_json::Value = match self.loaded.as_deref() {
             Some(text) => serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
                 .map_err(err)?,
@@ -281,7 +267,7 @@ impl Store {
         Ok(())
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != FORMAT {
+        if self.version != STORE_FORMAT {
             return Err("无法识别的清单版本".into());
         }
         let global_task = global_game_task();
@@ -308,7 +294,6 @@ impl Store {
                 return Err("改名目标无效或与其他记录重名".into());
             }
             let id = &rec.id;
-            let (helper, _) = task_names(id);
             let good_id = id.len() >= 2
                 && id.len() <= 32
                 && id.starts_with('r')
@@ -343,11 +328,23 @@ impl Store {
                 }
                 continue;
             }
+            // A newly managed account can lack its SID only before creation
+            // completes or during cleanup of that interrupted creation.
+            let valid_binding = if rec.admin_sid.is_empty() {
+                rec.admin_created_by_tool
+                    && matches!(rec.pending.as_str(), "创建" | "删除")
+                    && rec.allowed_sids.is_empty()
+            } else {
+                sid_ok(&rec.admin_sid)
+                    && rec.allowed_sids.len() == rec.allowed_users.len()
+                    && rec.allowed_sids.iter().all(|s| sid_ok(s))
+            };
             if !good_id
+                || !valid_binding
                 || !ids.insert(id.to_ascii_lowercase())
                 || !key_ok
                 || !rec.mode.eq_ignore_ascii_case("password")
-                || helper != rec.helper_task
+                || helper_task_name(id) != rec.helper_task
                 || !rec.game_task.eq_ignore_ascii_case(&global_task)
                 || !valid_account(&rec.admin_account)
                 || rec.allowed_users.iter().any(|u| !valid_account(u))
@@ -355,11 +352,6 @@ impl Store {
                     rec.pending.as_str(),
                     "" | "创建" | "删除" | "更新" | "策略更新" | "修复" | "任务重建"
                 ) || (rec.admin_created_by_tool && rec.rotation_resume().is_some()))
-                || (!rec.admin_sid.is_empty()
-                    && (!sid_ok(&rec.admin_sid)
-                        || rec.allowed_sids.len() != rec.allowed_users.len()
-                        || !rec.allowed_sids.iter().all(|s| sid_ok(s))))
-                || (rec.admin_sid.is_empty() && !rec.allowed_sids.is_empty())
             {
                 return Err(format!(
                     "记录 {:?} 的标识、模式、账户或任务字段异常，拒绝写入",
@@ -452,13 +444,6 @@ pub fn new_record_id(store: &Store) -> String {
         crate::ffi::random_bytes(&mut r);
     }
     format!("r{}", now_unix())
-}
-
-pub fn task_names(id: &str) -> (String, String) {
-    (
-        format!("Elevate-{}-Helper", id),
-        format!("Elevate-{}-Game", id),
-    )
 }
 
 #[cfg(test)]
@@ -594,14 +579,14 @@ pub fn recover() -> Result<(), String> {
 /// processes for the same installation conflict regardless of Windows session, while
 /// different installation directories stay independent. No lock file is created or held.
 pub struct WriterLock {
-    handle: crate::ffi::HANDLE,
+    handle: isize,
     #[allow(dead_code)]
     name: String,
 }
 impl Drop for WriterLock {
     fn drop(&mut self) {
         unsafe {
-            session_launcher::win::CloseHandle(self.handle);
+            session_launcher::win::CloseHandle(self.handle as crate::ffi::HANDLE);
         }
     }
 }
@@ -640,17 +625,37 @@ fn lock_named(name: &str) -> Result<WriterLock, String> {
         ));
     }
     Ok(WriterLock {
-        handle,
+        handle: handle as isize,
         name: name.to_string(),
     })
 }
 #[cfg(test)]
+pub(crate) fn test_record(id: &str, name: &str, account: &str) -> Record {
+    Record {
+        id: id.into(),
+        name: name.into(),
+        rename_to: String::new(),
+        admin_account: account.into(),
+        admin_sid: "S-1-5-21-10".into(),
+        allowed_sids: vec![],
+        pending: String::new(),
+        remove_profile: false,
+        admin_created_by_tool: false,
+        allowed_users: vec![],
+        helper_task: helper_task_name(id),
+        game_task: global_game_task(),
+        mode: "password".into(),
+        created_at: "1700000000".into(),
+        launch_key: "ab".repeat(32),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
     fn sample() -> Record {
-        let mut r: Record = serde_json::from_str(r#"{"id":"r123","name":"测试","admin_account":"alice","helper_task":"Elevate-r123-Helper","game_task":"Elevate-Game-0000000000000000","mode":"password","launch_key":"0123456789abcdef0123456789abcdef"}"#).unwrap();
-        r.game_task = global_game_task();
-        r
+        test_record("r123", "测试", "alice")
     }
     #[test]
     fn reject_invalid_manifest() {

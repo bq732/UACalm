@@ -121,6 +121,12 @@ mod util {
 }
 mod ops {
     use super::*;
+    pub fn check_layout() -> Result<(), String> {
+        if db(|m| m.fail == Some("layout")) {
+            return Err("test layout rejected".into());
+        }
+        Ok(())
+    }
     pub fn harden_private_file(p: &Path) -> Result<(), String> {
         util::verify_private_file(p)
     }
@@ -317,10 +323,6 @@ fn lock_global_game_task_acl() -> Result<(), String> {
         &[record::AUTHENTICATED_USERS_SID.into()],
     )
 }
-fn apply_game_task_acl(r: &Record) -> Result<(), String> {
-    assert_eq!(r.game_task, store::global_game_task());
-    lock_global_game_task_acl()
-}
 fn desktop_remove_sid_ace(_: &str) -> Result<(), String> {
     step("desktop")
 }
@@ -389,7 +391,12 @@ fn assert_config(r: &Record) {
 fn lifecycle_case(mode: bool, new: bool) {
     let mut s = fixture();
     let r = create_record(&mut s, request(mode, new)).unwrap();
-    assert_eq!(db(|m| m.tasks.len()), if mode { 1 } else { 2 });
+    let task_count = if mode { 1 } else { 2 };
+    assert_eq!(db(|m| m.tasks.len()), task_count);
+    assert_eq!(
+        db(|m| m.changes.iter().filter(|op| *op == "acl").count()),
+        task_count
+    );
     assert_global_task();
     assert_config(&r);
     assert_eq!(r.standard(), mode);
@@ -698,6 +705,24 @@ fn saved_pair() -> Store {
 }
 
 #[test]
+fn rejected_layout_prevents_theme_creation_and_replacement() {
+    use store::ThemeMode::*;
+    let mut s = fixture();
+    db(|m| m.fail = Some("layout"));
+    assert!(s.save_theme(Dark).is_err());
+    assert_eq!(s.theme, Auto);
+    assert!(fs::read_dir(store::root()).unwrap().next().is_none());
+
+    db(|m| m.fail = None);
+    create_record(&mut s, request(true, false)).unwrap();
+    let before = fs::read(store::store_path()).unwrap();
+    db(|m| m.fail = Some("layout"));
+    assert!(s.save_theme(Light).is_err());
+    assert_eq!(s.theme, Auto);
+    assert_eq!(fs::read(store::store_path()).unwrap(), before);
+}
+
+#[test]
 fn theme_persists_before_first_record_and_survives_task_changes() {
     use store::ThemeMode::*;
     let mut s = fixture();
@@ -726,6 +751,26 @@ fn theme_persists_before_first_record_and_survives_task_changes() {
     assert_eq!(Store::load().unwrap().theme, Dark);
     delete_record(&mut s, 0, false).unwrap();
     assert_eq!(Store::load().unwrap().theme, Dark);
+}
+
+#[test]
+fn rapid_theme_changes_preserve_the_snapshot_and_external_updates(){
+    use store::ThemeMode::*;
+    let mut s=saved_pair();
+    let records=s.records.clone();
+    let backup=store::store_path().with_extension("json.bak");
+    let stable=fs::read(&backup).unwrap();
+    for mode in [Light,Dark,Auto].into_iter().cycle().take(48){
+        s.save_theme(mode).unwrap();
+        let after=Store::load().unwrap();
+        assert_eq!(after.theme,mode);
+        assert_eq!(after.records,records);
+    }
+    assert_eq!(fs::read(backup).unwrap(),stable);
+    let mut external=Store::load().unwrap();
+    external.save_theme(Dark).unwrap();
+    assert!(s.save_theme(Light).is_err());
+    assert_eq!(Store::load().unwrap().theme,Dark);
 }
 
 #[test]
@@ -899,6 +944,31 @@ fn unknown_version_cannot_be_silently_downgraded() {
     assert!(!store::store_path().exists());
 }
 #[test]
+fn incomplete_records_are_rejected_without_rewriting_the_manifest() {
+    let s = saved_pair();
+    let path = store::store_path();
+    let good = serde_json::to_value(&s).unwrap();
+    for i in 0..s.records.len() {
+        for field in good["records"][i].as_object().unwrap().keys() {
+            let mut raw = good.clone();
+            raw["records"][i].as_object_mut().unwrap().remove(field);
+            let text = raw.to_string();
+            fs::write(&path, &text).unwrap();
+            assert!(Store::load().is_err(), "record {i}, missing {field}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+    let mut missing_sid = s.clone();
+    missing_sid.records[0].admin_sid.clear();
+    missing_sid.records[0].allowed_sids.clear();
+    assert!(missing_sid.validate().is_err());
+    missing_sid.records[0].pending = "创建".into();
+    assert!(missing_sid.validate().is_ok());
+    missing_sid.records[0].pending = "删除".into();
+    assert!(missing_sid.validate().is_ok());
+}
+
+#[test]
 fn incompatible_layout_is_never_interpreted_as_named_folders() {
     let _s = fixture();
     let p = store::store_path();
@@ -984,7 +1054,8 @@ fn comprehensive_repair_handles_missing_task_and_corrupt_files_in_one_pass() {
     assert_global_task();
     assert_eq!(grants(&r), r.allowed_sids);
     assert!(Store::load().unwrap().records[0].pending.is_empty());
-    assert!(touched("files") && touched("register") && touched("acl"));
+    assert!(touched("files") && touched("register"));
+    assert_eq!(db(|m| m.changes.iter().filter(|op| *op == "acl").count()), 2);
     assert!(!touched("password"));
 }
 
@@ -1189,12 +1260,12 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
     let mut req = request(false, false);
     req.name = "工具 A".into();
     let r = create_record(&mut s, req).unwrap();
-    assert_eq!(r.target_dir(), store::records_dir().join("工具 A"));
+    assert_eq!(r.record_dir(), store::records_dir().join("工具 A"));
     assert_eq!(fs::read_dir(r.record_dir()).unwrap().count(), 0);
     assert_config(&r);
     let nested = Path::new("一级").join("二级");
-    fs::create_dir_all(r.target_dir().join(&nested)).unwrap();
-    fs::write(r.target_dir().join(&nested).join("note.txt"), "unchanged").unwrap();
+    fs::create_dir_all(r.record_dir().join(&nested)).unwrap();
+    fs::write(r.record_dir().join(&nested).join("note.txt"), "unchanged").unwrap();
     reset();
     for name in ["工具 a", "办公 = 工具 🧪", "新记录"] {
         let mut u = update(&["one"]);
@@ -1205,7 +1276,7 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
         assert_eq!(rec.launch_key, r.launch_key);
         assert_eq!(rec.game_task, r.game_task);
         assert_eq!(
-            fs::canonicalize(rec.target_dir())
+            fs::canonicalize(rec.record_dir())
                 .unwrap()
                 .file_name()
                 .unwrap(),
@@ -1213,13 +1284,13 @@ fn records_are_empty_and_rename_preserves_files_and_stable_config() {
         );
         assert_config(rec);
         assert_eq!(
-            fs::read_to_string(rec.target_dir().join(&nested).join("note.txt")).unwrap(),
+            fs::read_to_string(rec.record_dir().join(&nested).join("note.txt")).unwrap(),
             "unchanged"
         );
         assert_eq!(Store::load().unwrap().records[0].name, name);
     }
     assert!(db(|m| m.changes.is_empty()));
-    assert!(!r.target_dir().exists());
+    assert!(!r.record_dir().exists());
     assert!(!r.key_path().exists());
 }
 
