@@ -151,7 +151,7 @@ fn in_local_group(name: &str, group: &str, include_indirect: bool) -> Result<boo
             Ok((0..read as usize).any(|index| {
                 let item = &*groups.cast::<LOCALGROUP_USERS_INFO_0>().add(index);
                 !item.name.is_null()
-                    && session_launcher::util::from_wide_ptr(item.name).eq_ignore_ascii_case(group)
+                    && uacalm_runtime::util::from_wide_ptr(item.name).eq_ignore_ascii_case(group)
             }))
         };
         if !groups.is_null() {
@@ -263,7 +263,7 @@ pub fn local_user_names(normal_only: bool) -> Result<Vec<String>, String> {
                         incomplete = true;
                         break;
                     }
-                    names.push(session_launcher::util::from_wide_ptr(item.name));
+                    names.push(uacalm_runtime::util::from_wide_ptr(item.name));
                 }
             }
             unsafe { NetApiBufferFree(buf.cast()) };
@@ -308,7 +308,7 @@ pub fn create(name: &str, password: &str) -> Result<(), String> {
     unsafe {
         let wname = wide(name);
         let wpass = zeroize::Zeroizing::new(wide(password));
-        let wcomment = wide("SessionLauncher dedicated admin (managed by ElevatorManager)");
+        let wcomment = wide("UACalm dedicated administrator");
         let info = USER_INFO_1 {
             name: wname.as_ptr() as LPWSTR,
             password: wpass.as_ptr() as LPWSTR,
@@ -330,7 +330,7 @@ pub fn create(name: &str, password: &str) -> Result<(), String> {
             let detail = match rc {
                 2202 => "账户名无效。请检查长度、特殊字符及结尾的句点。".to_owned(),
                 2224 => "同名账户已存在，请换一个专用账户名。".to_owned(),
-                _ => session_launcher::util::win32_error_string(rc),
+                _ => uacalm_runtime::util::win32_error_string(rc),
             };
             return Err(format!(
                 "无法创建本地账户「{name}」。{detail}（NetUserAdd 错误 {rc}，参数 {err}）"
@@ -396,7 +396,7 @@ fn add_local_member(name: &str, expected_sid: &str, group: &str) -> Result<(), S
     if !matches!(rc, NERR_SUCCESS | ERROR_MEMBER_IN_ALIAS) {
         let cause = match rc {
             ERROR_NO_SUCH_MEMBER => "Windows 无法识别该成员。请核对本地账户是否仍存在。".into(),
-            _ => session_launcher::util::win32_error_string(rc),
+            _ => uacalm_runtime::util::win32_error_string(rc),
         };
         return Err(format!("无法将账户「{name}」加入本地组「{group}」。{cause}（NetLocalGroupAddMembers 错误 {rc}）"));
     }
@@ -635,7 +635,7 @@ pub fn profile_path(sid: &str) -> Option<String> {
         if rc != 0 || size <= 2 {
             return None;
         }
-        Some(session_launcher::util::from_wide_slice(&buf))
+        Some(uacalm_runtime::util::from_wide_slice(&buf))
     }
 }
 

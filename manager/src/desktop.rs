@@ -15,8 +15,8 @@ use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    platform::windows::{CornerPreference, WindowAttributesExtWindows},
-    window::{Window, WindowId},
+    platform::windows::{CornerPreference, IconExtWindows, WindowAttributesExtWindows},
+    window::{Icon, Window, WindowId},
 };
 
 enum Event {
@@ -58,7 +58,10 @@ fn create_window(
 ) -> Result<Window, winit::error::OsError> {
     // egui-winit enables the undecorated shadow by default. Its WM_NCCALCSIZE
     // adjustment moves the client area one pixel below the top of the window.
+    let icon = |size| Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(size, size))).ok();
     let attrs = egui_winit::create_winit_window_attributes(ctx, builder.clone())
+        .with_window_icon(icon(32))
+        .with_taskbar_icon(icon(64))
         .with_undecorated_shadow(false)
         .with_corner_preference(CornerPreference::Round);
     let attrs = egui_winit::apply_monitor_to_window_attributes(attrs, builder, events);
@@ -495,6 +498,7 @@ fn custom_frame_preserves_border_painting_without_activation_flashes() {
 #[test]
 fn hidden_window_draws_from_the_top_and_keeps_round_corners() {
     use std::time::Duration;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
@@ -522,6 +526,9 @@ fn hidden_window_draws_from_the_top_and_keeps_round_corners() {
     events.pump_app_events(Some(Duration::ZERO), &mut test);
     let window = test.0.unwrap();
     let hwnd = window_hwnd(&window).unwrap();
+    for size in [ICON_SMALL, ICON_BIG] {
+        assert_ne!(unsafe { SendMessageW(hwnd, WM_GETICON, size as usize, 0) }, 0);
+    }
     let ctx = egui::Context::default();
     let mut appearance = super::appearance::Appearance::default();
     appearance.attach(&ctx, &window);

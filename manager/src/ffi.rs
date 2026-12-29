@@ -227,8 +227,8 @@ pub fn sid_to_string(sid: PSID) -> Option<String> {
         if ConvertSidToStringSidW(sid, &mut p) == 0 || p.is_null() {
             return None;
         }
-        let s = session_launcher::util::from_wide_ptr(p);
-        session_launcher::win::LocalFree(p as *mut c_void);
+        let s = uacalm_runtime::util::from_wide_ptr(p);
+        uacalm_runtime::win::LocalFree(p as *mut c_void);
         Some(s)
     }
 }
@@ -244,13 +244,13 @@ pub fn string_to_sid_bytes(s: &str) -> Result<Vec<u8>, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        let len = session_launcher::win::GetLengthSid(sid) as usize;
+        let len = uacalm_runtime::win::GetLengthSid(sid) as usize;
         let bytes = if len > 0 {
             std::slice::from_raw_parts(sid as *const u8, len).to_vec()
         } else {
             Vec::new()
         };
-        session_launcher::win::LocalFree(sid);
+        uacalm_runtime::win::LocalFree(sid);
         if bytes.is_empty() {
             Err("empty SID".to_string())
         } else {

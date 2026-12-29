@@ -1,14 +1,16 @@
 [package]
-name = "session-launcher"
+name = "uacalm-runtime"
 version = "0.1.0"
 edition = "2021"
-description = "Run an elevated program as another admin user inside the active standard-user session (Windows), Rust reimplementation of Kidades/SessionLauncher"
+license = "AGPL-3.0-only"
+repository = "https://github.com/bq732/UACalm"
+description = "UACalm runtime for approved Windows applications"
 
 [workspace]
 members = ["manager", "."]
 
 [lib]
-name = "session_launcher"
+name = "uacalm_runtime"
 path = "src/lib.rs"
 
 [[bin]]
@@ -35,5 +37,5 @@ panic = "abort"
 strip = true
 
 # Keep size optimization for the launchers, vectorize the GUI software renderer.
-[profile.release.package.elevator-manager]
+[profile.release.package.uacalm]
 opt-level = 3

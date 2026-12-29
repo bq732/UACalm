@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" fill="none">
+  <title>UACalm</title>
+  <defs>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="24" y1="14" x2="100" y2="111">
+      <stop stop-color="#029BFF"/>
+      <stop offset=".47" stop-color="#0742F6"/>
+      <stop offset="1" stop-color="#2009B9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M64 5 C72 5 88 15 108 20 Q117 22 117 31 V59 C117 87 98 107 71 121 Q64 125 57 121 C30 107 11 87 11 59 V31 Q11 22 20 20 C40 15 56 5 64 5 Z"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#FFFFFF" stroke-width="10" d="M37 58 L64 35 L91 58"/>
+    <path stroke="#34F2C6" stroke-width="9" d="M34 80 C44 72 52 74 62 80 C77 89 83 72 94 78"/>
+  </g>
+</svg>

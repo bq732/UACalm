@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![deny(unsafe_code)]
 #![allow(dead_code)]
-extern crate self as session_launcher;
+extern crate self as uacalm_runtime;
 use std::{
     cell::RefCell,
     collections::HashMap,

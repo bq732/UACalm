@@ -103,7 +103,7 @@ fn task_checks(
     let run_sids: Vec<String> = if helper {
         Vec::new()
     } else {
-        vec![session_launcher::record::AUTHENTICATED_USERS_SID.to_string()]
+        vec![uacalm_runtime::record::AUTHENTICATED_USERS_SID.to_string()]
     };
     let sd = tscom::security(&task, 7)?;
     let mut issues = sddl::check_task_locked(&sd, &run_sids);

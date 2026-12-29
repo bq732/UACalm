@@ -4,7 +4,7 @@
 //! (records are keyed by their unique record name):
 //!
 //!   <program dir>\
-//!       ElevatorManager.exe
+//!       UACalm.exe
 //!       records.json                  all records (private: read/write only by admin/SYSTEM)
 //!       records\<name>\               user-supplied target files
 //!       runtime\

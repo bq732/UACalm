@@ -1,8 +1,8 @@
 //! Manager data store. There is no fixed install location: everything is relative to the
-//! directory that holds `ElevatorManager.exe`.
+//! directory that holds `UACalm.exe`.
 //!
 //!   <program dir>\
-//!       ElevatorManager.exe   (single portable exe; the three runtime exes are embedded)
+//!       UACalm.exe   (single portable exe; the three runtime exes are embedded)
 //!       records.json          (this store)
 //!       records\<name>\       (user files only)
 //!       runtime\              (ONE shared runtime for all records):
@@ -20,8 +20,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub use session_launcher::record::{helper_task_name, name_error};
-use session_launcher::record::{
+pub use uacalm_runtime::record::{helper_task_name, name_error};
+use uacalm_runtime::record::{
     global_game_task_for, key_path as record_key_path, valid_launch_key, KEY_DIR, STORE_FORMAT,
 };
 
@@ -35,7 +35,7 @@ pub fn root() -> PathBuf {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .expect("无法确定程序目录，已停止")
     });
-    PathBuf::from(session_launcher::util::display_path(dir))
+    PathBuf::from(uacalm_runtime::util::display_path(dir))
 }
 /// This installation's global SYSTEM task name (`Elevate-Game-<hash of program dir>`).
 /// Per-installation so multiple deployments on one computer do not share or overwrite
@@ -549,11 +549,11 @@ pub fn backup() -> Result<Store, String> {
 
 /// Tighten a store file to private (admin/SYSTEM read+write only) and verify it.
 fn ensure_private_file(p: &Path) -> Result<(), String> {
-    if session_launcher::util::verify_private_file(p).is_ok() {
+    if uacalm_runtime::util::verify_private_file(p).is_ok() {
         return Ok(());
     }
     crate::ops::harden_private_file(p)?;
-    session_launcher::util::verify_private_file(p)
+    uacalm_runtime::util::verify_private_file(p)
 }
 pub fn recover() -> Result<(), String> {
     if Store::load().is_ok() {
@@ -575,7 +575,7 @@ pub fn recover() -> Result<(), String> {
 }
 
 /// Cross-session exclusive writer lock backed by a named kernel mutex. The name is a fixed
-/// prefix (`Global\ElevatorManager-Writer-`) plus the installation path hash, so two manager
+/// prefix (`Global\UACalm-Writer-`) plus the installation path hash, so two manager
 /// processes for the same installation conflict regardless of Windows session, while
 /// different installation directories stay independent. No lock file is created or held.
 pub struct WriterLock {
@@ -586,7 +586,7 @@ pub struct WriterLock {
 impl Drop for WriterLock {
     fn drop(&mut self) {
         unsafe {
-            session_launcher::win::CloseHandle(self.handle as crate::ffi::HANDLE);
+            uacalm_runtime::win::CloseHandle(self.handle as crate::ffi::HANDLE);
         }
     }
 }
@@ -596,7 +596,7 @@ pub fn writer_lock_name() -> String {
     let hash = task
         .strip_prefix("Elevate-Game-")
         .unwrap_or(task.as_str());
-    format!("Global\\ElevatorManager-Writer-{hash}")
+    format!("Global\\UACalm-Writer-{hash}")
 }
 
 pub fn writer_lock() -> Result<WriterLock, String> {
@@ -614,10 +614,10 @@ fn lock_named(name: &str) -> Result<WriterLock, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let last = unsafe { session_launcher::win::GetLastError() };
+    let last = unsafe { uacalm_runtime::win::GetLastError() };
     if last == ERROR_ALREADY_EXISTS {
         unsafe {
-            session_launcher::win::CloseHandle(handle);
+            uacalm_runtime::win::CloseHandle(handle);
         }
         return Err(format!(
             "已有另一个管理端在运行：该安装目录的全局锁 '{}' 已被占用，请关闭其他管理端。",
@@ -677,7 +677,7 @@ mod tests {
     #[test]
     fn exclusive_lock() {
         let name = format!(
-            "Local\\ElevatorManager-Test-{}-{}",
+            "Local\\UACalm-Test-{}-{}",
             std::process::id(),
             now_unix()
         );

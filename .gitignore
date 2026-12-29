@@ -3,3 +3,9 @@
 
 # Logs produced when running the tools from this directory
 *.log
+
+# Local installations can contain credentials, launch keys and private applications.
+records.json*
+records/
+runtime/
+*.key

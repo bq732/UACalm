@@ -14,8 +14,8 @@
 //! The startup/exiting lines are written to `launcher-helper.log` in the shared runtime
 //! directory next to the exe.
 
-use session_launcher::util::{find_record_by_id, helper_event, set_log_record};
-use session_launcher::win::Sleep;
+use uacalm_runtime::util::{find_record_by_id, helper_event, set_log_record};
+use uacalm_runtime::win::Sleep;
 use std::io::Write;
 
 /// How long the helper stays alive after starting; must outlast SessionLauncher's

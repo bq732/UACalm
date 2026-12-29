@@ -2,6 +2,8 @@
 name = "record-safety-tests"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/bq732/UACalm"
 publish = false
 
 [workspace]

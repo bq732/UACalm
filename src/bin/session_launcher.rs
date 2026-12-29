@@ -3,7 +3,7 @@
 // Logs are written to session-launcher.log (only fixed audit event names are persisted).
 #![windows_subsystem = "windows"]
 
-//! SessionLauncher.exe — hardened Rust reimplementation of Kidades/SessionLauncher.
+//! SessionLauncher.exe — UACalm's local session launcher.
 //!
 //! One shared executable in `<program dir>\runtime\`. All record configuration is read from
 //! the private `<program dir>\records.json`; the record is named inside the authenticated
@@ -49,9 +49,9 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
-use session_launcher::record::RecordEntry;
-use session_launcher::util::*;
-use session_launcher::win::*;
+use uacalm_runtime::record::RecordEntry;
+use uacalm_runtime::util::*;
+use uacalm_runtime::win::*;
 
 const HELPER_NAME: &str = "LauncherHelper.exe";
 
@@ -1140,7 +1140,7 @@ fn lsa_string(text: &[u8]) -> LSA_STRING {
 fn lsa_connect() -> Result<LsaHandle, String> {
     let mut handle: HANDLE = std::ptr::null_mut();
     let mut mode = 0u32;
-    let name = lsa_string(b"ElevatorManager");
+    let name = lsa_string(b"UACalm");
     let st = unsafe { LsaRegisterLogonProcess(&name, &mut handle, &mut mode) };
     if st < 0 {
         return Err(format!(
@@ -1296,11 +1296,11 @@ fn s4u_admin_token(acc: &AccountName, logon_sid: &[u8]) -> Result<HANDLE, String
         SourceName: [0; 8],
         SourceIdentifier: LUID::default(),
     };
-    for (dst, src) in source.SourceName.iter_mut().zip(*b"Elevator") {
+    for (dst, src) in source.SourceName.iter_mut().zip(*b"UACalm") {
         *dst = src as i8;
     }
     unsafe { AllocateLocallyUniqueId(&mut source.SourceIdentifier) };
-    let origin = lsa_string(b"ElevatorManager");
+    let origin = lsa_string(b"UACalm");
 
     let mut last = String::new();
     for (logon_type, groups) in [

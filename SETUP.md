@@ -1,6 +1,10 @@
-# 提权启动器使用与维护
+# UACalm 使用与维护
 
-ElevatorManager 是 Windows 管理端。每条记录有独立的启动目录、可提权用户和启动凭证。同一安装目录的所有记录共用运行时和一条全局 SYSTEM 启动任务。专用管理员账户模式另有一条记录专属的凭据任务。管理端内嵌三个运行时文件，新部署只需分发 `ElevatorManager.exe`。
+[English](README.md) · [简体中文](README.zh-CN.md) · [AGPL-3.0-only](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.txt)
+
+**按需提权，自选身份，保留 UAC。**
+
+UACalm 是一款轻量级、基于策略的 Windows 应用提权管理工具。每条记录有独立的启动目录、可提权用户和启动凭证。同一安装目录的所有记录共用运行时和一条全局 SYSTEM 启动任务。专用管理员账户模式另有一条记录专属的凭据任务。管理端内嵌三个运行时文件，新部署只需分发 `UACalm.exe`。
 
 ## 窗口外观与运行环境
 
@@ -21,6 +25,8 @@ ElevatorManager 是 Windows 管理端。每条记录有独立的启动目录、�
 
 ## 1. 文件布局和命名
 
+**授权对整个记录生效。** 同一条记录中的用户可以启动记录目录及子目录中所有通过校验的目标。需要区分权限时，请拆成不同记录。不要授权可以加载用户可写脚本、插件或任意命令的工具。
+
 每条记录的 `records\<记录名>\` 创建时为空，可存放目标文件和子文件夹。程序按相对于该目录的路径识别目标。安装目录里的 `records.json` 是版本 3 的私有清单，保存记录、账户 SID、任务名、启动密钥和待处理状态。共用的 `runtime\` 存放运行程序、日志和 `keys\<记录名>.key`。启动凭证文件只向相应的可提权用户授予读取权限，管理员和 SYSTEM 保留管理权限。
 
 管理端只读取版本 3 的清单。每条记录都要明确指定 `mode`（`password` 或 `standard`），缺少必填字段时暂停写入。自动提权记录的专用账户名、账户 SID 和凭据任务名均为空字符串。专用管理员账户记录须绑定账户 SID，只有工具新建账户未完成及其清理期间允许暂缺 SID。
@@ -31,7 +37,7 @@ ElevatorManager 是 Windows 管理端。每条记录有独立的启动目录、�
 
 ## 2. 新建记录
 
-将管理端放到独立的、仅受信任管理员可写的目录。不要放在桌面、下载目录、共享可写目录，也不要为安装本工具批量修改系统目录权限。打开管理端并完成 Windows 管理员授权。管理端只在目录和清单检查通过、持有独占管理锁时扫描内部文件。不会接管安装目录或改变目录本身的权限。
+将 `UACalm.exe` 放到独立的、仅受信任管理员可写的目录，例如 `C:\Program Files\UACalm`。不要放在桌面、下载目录、共享可写目录，也不要为安装本工具批量修改系统目录权限。打开管理端并完成 Windows 管理员授权。管理端只在目录和清单检查通过、持有独占管理锁时扫描内部文件。不会接管安装目录或改变目录本身的权限。
 
 切换记录或退出时，如有未保存的修改，管理端会先询问。选「继续编辑」或按 Esc 可保留输入。管理端使用按安装路径区分的跨会话命名互斥量，未取得写入锁时显示「写入已暂停」。目录或清单变化、窗口重新获得焦点会触发复查。持续失败时重试间隔从 2 秒逐步增加至 60 秒。正常加载后会检查本安装的全局 SYSTEM 任务，缺失时自动创建。
 
@@ -84,7 +90,7 @@ ElevatorManager 是 Windows 管理端。每条记录有独立的启动目录、�
 
 ```text
 程序目录\
-  ElevatorManager.exe
+  UACalm.exe
   records.json                   版本 3 私有清单，含主题、任务记录和启动密钥
   records.json.bak               上一次稳定清单，存在历史版本时生成
   records\<记录名>\               目标及其配套文件
@@ -133,28 +139,30 @@ ElevatorManager 是 Windows 管理端。每条记录有独立的启动目录、�
 
 ## 6. 从源码构建与测试
 
-使用 Windows x64、稳定版 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。在包含根 `Cargo.toml` 的目录打开 PowerShell。
+使用 Windows x64、稳定版 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK（含资源编译器 `rc.exe`）。在包含根 `Cargo.toml` 的目录打开 PowerShell。
 
 保留项目根目录下的 `.cargo/config.toml`。它对 `x86_64-pc-windows-msvc` 启用 `+crt-static`。发布前用 `dumpbin /dependents` 检查四个 EXE，确认没有直接导入 `VCRUNTIME*.dll`、`MSVCP*.dll`、`ucrtbase.dll` 或 `api-ms-win-crt-*.dll`。
 
 ```powershell
-cargo build --locked --release --bins -p session-launcher
+cargo build --locked --release --bins -p uacalm-runtime
 cargo test --locked --workspace
-cargo build --locked --release -p elevator-manager
+cargo build --locked --release -p uacalm
 ```
 
-先构建运行时，再测试或构建管理端。`manager/build.rs` 检查运行时文件和源码时间，随后用 `include_bytes!` 嵌入。发布文件为 `target\release\ElevatorManager.exe`。依赖缓存齐全时可给命令增加 `--offline`。
+先构建运行时，再测试或构建管理端。`manager/build.rs` 检查运行时文件和源码时间，随后用 `include_bytes!` 嵌入。发布文件为 `target\release\UACalm.exe`。依赖缓存齐全时可给命令增加 `--offline`。
 
-测试覆盖主题写入条件、清单校验、启动参数、全局任务与专用账户的权限检查、写入冲突、备份失败、账户身份、任务删除失败、内存中的任务定义、快捷方式、界面离屏渲染和日志轮转。部分测试需要 Windows 本地账户服务、任务计划服务和临时目录。测试不会注册真实任务或创建管理员账户。部署前建议在可还原的隔离 Windows 环境验证两种模式的创建、启动、授权撤销、修复与清理。
+项目图标的矢量源文件为 `assets/uacalm.svg`。Windows 资源使用 `assets/uacalm.ico`，包含从 16 到 256 像素的多种尺寸。更换图标时请同步更新这两个文件，保留 ICO 中的 64 × 64 像素 RGBA PNG。构建脚本从该尺寸生成标题栏贴图，将 ICO 和版本信息嵌入 EXE。窗口和任务栏直接读取 EXE 中的图标资源，部署时无需复制 `assets`。
+
+测试覆盖窗口和任务栏图标加载、标题栏贴图复用、主题写入条件、清单校验、启动参数、全局任务与专用账户的权限检查、写入冲突、备份失败、账户身份、任务删除失败、内存中的任务定义、快捷方式、界面离屏渲染和日志轮转。部分测试需要 Windows 本地账户服务、任务计划服务和临时目录。测试不会注册真实任务或创建管理员账户。部署前建议在可还原的隔离 Windows 环境验证两种模式的创建、启动、授权撤销、修复与清理。
 
 ### 窗口和响应测试
 
 Release 配置仅将管理端软件渲染所在的包设为速度优化，三个运行时仍使用体积优化。以下命令分别验证目录通知、窗口切换和离屏绘制耗时。
 
 ```powershell
-cargo test --locked -p elevator-manager recursive_events_arrive_before_fallback -- --nocapture
-cargo test --release --locked -p elevator-manager sandbox_display -- --ignored --nocapture
-cargo test --release --locked -p elevator-manager bench_render_frame -- --ignored --nocapture
+cargo test --locked -p uacalm recursive_events_arrive_before_fallback -- --nocapture
+cargo test --release --locked -p uacalm sandbox_display -- --ignored --nocapture
+cargo test --release --locked -p uacalm bench_render_frame -- --ignored --nocapture
 ```
 
 窗口测试需要能创建独立 Windows 桌面，须单独运行。它只在未激活的测试桌面上创建测试窗口，跳过管理端的账户和任务初始化，检查缩放、最大化、还原、过渡画面、连续切换主题及最小化时接收后台结果。采样只覆盖测试窗口的客户区。动画的视觉效果仍受系统合成器、远程会话及系统动画设置影响。
@@ -188,3 +196,34 @@ cargo test --manifest-path manager/tests/windows/Cargo.toml --lib --locked
 测试使用临时目录和合成数据，检查 Unicode 快捷方式、两种模式的清单校验、凭证格式、日志脱敏及轮转。父测试只运行测试程序自身的副本，在两种配置下分别核对默认工作目录和显式指定的目录、进程号、退出状态和结果文件。`log_worker` 由父用例显式调用，常规扫描中标记为忽略。此测试不注册计划任务，也不验证实际提权会话。
 
 独立记录回归另会在创建、更新、模拟修复失败、重试和删除后，扫描临时清单、备份、配置和其他测试文件中的 UTF-8 与 UTF-16LE 合成密码标记。它只验证这些已检查的落盘路径。
+
+## 7. 许可证与发布
+
+UACalm 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`）。本机部署只需 `UACalm.exe`。对外提供下载时，建议将下列材料和二进制文件放在同一发布页，方便接收者取得。
+
+- 附上 `LICENSE`、[第三方声明](THIRD-PARTY-NOTICES.txt) 和所用 Rust 工具链的标准库声明。可用 `rustc --print sysroot` 定位工具链目录，在 `share\doc\rust\` 下查找 `COPYRIGHT-library.html` 及其引用的 `licenses\` 文件。
+- 按第 6 条提供与该二进制版本匹配的完整对应源码，包括修改、构建脚本、锁文件和必要资源。建议使用固定版本的源码归档，并包含重建所需的第三方源码或提供相应获取途径。不要将安装目录中的清单、凭证、日志或用户资料打包。
+- 如果修改版支持用户通过网络远程交互，按第 13 条向这些用户显著提供免费获取该版本对应源码的途径。
+
+### 第三方组件与字体
+
+三个 Cargo 工作区的锁文件共涉及 212 个第三方包版本。当前 Windows x64 构建和测试解析出 98 个，其中 71 个位于普通依赖树中（排除过程宏）。第三方声明按包版本列出适用条款和版权信息。多选许可的 `self_cell` 使用 Apache-2.0 选项，`dpi` 同时保留 Apache-2.0 与 MIT 声明，Unicode 数据保留其单独许可。
+
+管理端通过 egui 嵌入 Hack、Ubuntu Light 和 egui 图标子集。第三方声明同时收录字体条款。微软雅黑、Segoe 图标等字体在运行时从本机读取。不要随安装包复制 Windows 字体。
+
+### 设计灵感
+
+UACalm 的应用提权策略设计受 [Microsoft Intune Endpoint Privilege Management（EPM）](https://learn.microsoft.com/zh-cn/intune/epm/overview) 启发。管理端和运行端均使用 Rust 独立开发，策略在本机配置和执行，无需接入 Intune。
+
+文件句柄检查思路参考了 [run-admin-gate](https://github.com/UnkAtreus/run-admin-gate)（Apache-2.0），界面配色和透明度参考了 [Arke](https://github.com/Koimsurai/Arke)（AGPL-3.0）。这些项目没有作为 Cargo 依赖打包。
+
+### 更新依赖后复查许可
+
+更新依赖、字体、目标平台或编译选项后，重新核对实际构建内容和第三方声明。在仓库根目录运行以下命令，可查看三个工作区在 Windows x64 上的锁定依赖和许可证。
+
+```powershell
+foreach ($manifest in 'Cargo.toml', 'manager/tests/isolated/Cargo.toml', 'manager/tests/windows/Cargo.toml') {
+    cargo tree --locked --manifest-path $manifest --target x86_64-pc-windows-msvc --prefix none --format '{p} {l}' |
+        Sort-Object -Unique
+}
+```

@@ -28,14 +28,14 @@
 
 use std::io::Write;
 
-use session_launcher::com;
-use session_launcher::record::name_error;
-use session_launcher::util::*;
-use session_launcher::win::*;
+use uacalm_runtime::com;
+use uacalm_runtime::record::name_error;
+use uacalm_runtime::util::*;
+use uacalm_runtime::win::*;
 
 fn show_box(text: &str, error: bool) {
     let t = to_wide(text);
-    let cap = to_wide("SessionTrigger");
+    let cap = to_wide("UACalm");
     let icon = if error {
         MB_ICONERROR
     } else {

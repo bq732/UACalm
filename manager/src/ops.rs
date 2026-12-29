@@ -5,10 +5,10 @@ use crate::sddl;
 use crate::store::{self, Record, Store};
 use crate::{identity, tscom};
 
-use session_launcher::com;
-use session_launcher::record::AUTHENTICATED_USERS_SID;
-use session_launcher::util;
-use session_launcher::win;
+use uacalm_runtime::com;
+use uacalm_runtime::record::AUTHENTICATED_USERS_SID;
+use uacalm_runtime::util;
+use uacalm_runtime::win;
 
 use std::ffi::c_void;
 use std::io::Write as _;
@@ -120,7 +120,7 @@ pub fn ensure_layout() -> Result<(), String> {
     Ok(())
 }
 
-/// The three runtime executables embedded into ElevatorManager.exe at build time.
+/// The three runtime executables embedded into UACalm.exe at build time.
 fn runtime_payload() -> [(&'static str, &'static [u8]); 3] {
     [
         (LAUNCHER_EXE, crate::runtime_blobs::SESSION_LAUNCHER),
@@ -134,7 +134,7 @@ pub fn check_runtime_payload() -> Result<(), String> {
     for (exe, bytes) in runtime_payload() {
         if bytes.len() < 4096 {
             return Err(format!(
-                "管理端内置的运行时 '{}' 异常（{} 字节），请重新构建 ElevatorManager.exe",
+                "管理端内置的运行时 '{}' 异常（{} 字节），请重新构建 UACalm.exe",
                 exe,
                 bytes.len()
             ));
@@ -193,10 +193,10 @@ pub(crate) fn write_key_file(record: &Record, key: &str, allowed_sids: &[String]
     ensure_layout()?;
     let keys = store::keys_dir();
     util::verify_admin_only_dir(&keys)?;
-    if let Some(reason) = session_launcher::record::name_error(&record.name) {
+    if let Some(reason) = uacalm_runtime::record::name_error(&record.name) {
         return Err(reason.to_string());
     }
-    if !session_launcher::record::valid_launch_key(key) {
+    if !uacalm_runtime::record::valid_launch_key(key) {
         return Err("启动凭证格式无效".into());
     }
     let mut rnd = [0u8; 6];
@@ -456,7 +456,7 @@ pub fn register_global_game_task() -> Result<(), String> {
         user_id: "SYSTEM".to_string(),
         logon_type: tscom::TASK_LOGON_SERVICE_ACCOUNT,
         password: None,
-        description: "ElevatorManager global SYSTEM launcher (password/automatic-elevation records of this installation)"
+        description: "UACalm global SYSTEM launcher (password/automatic-elevation records of this installation)"
             .to_string(),
         exec_time_limit: "PT5M".to_string(),
         parallel: true,
@@ -526,7 +526,7 @@ pub fn register_helper_task(record: &Record, password: &str) -> Result<(), Strin
         user_id: format!("{}\\{}", computer_name(), record.admin_account),
         logon_type: tscom::TASK_LOGON_PASSWORD,
         password: Some(password),
-        description: format!("ElevatorManager token host for record {}", record.id),
+        description: format!("UACalm token host for record {}", record.id),
         exec_time_limit: "PT1M".to_string(),
         parallel: false,
     };

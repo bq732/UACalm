@@ -38,7 +38,7 @@ const CLSID_TASKSCHEDULER: GUID = GUID {
 
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const CLSCTX_LOCAL_SERVER: u32 = 4;
-use session_launcher::com::init as co_init;
+use uacalm_runtime::com::init as co_init;
 const DISPATCH_METHOD: u16 = 1;
 const DISPATCH_PROPERTYGET: u16 = 2;
 const DISPATCH_PROPERTYPUT: u16 = 4;
@@ -255,7 +255,7 @@ impl Dispatch {
     }
     fn get_dispid(&self, name: &str) -> Result<i32, String> {
         let vtbl = self.vtbl();
-        let nw = session_launcher::util::to_wide(name);
+        let nw = uacalm_runtime::util::to_wide(name);
         let names: [*const u16; 1] = [nw.as_ptr()];
         let mut dispid: i32 = -1;
         let mut hr = unsafe {
@@ -344,7 +344,7 @@ impl Dispatch {
         if hr < 0 {
             let mut detail = String::new();
             if !ei.bstrDescription.is_null() {
-                detail = session_launcher::util::from_wide_ptr(ei.bstrDescription);
+                detail = uacalm_runtime::util::from_wide_ptr(ei.bstrDescription);
                 SysFreeString(ei.bstrDescription);
             }
             if !ei.bstrSource.is_null() {
@@ -388,7 +388,7 @@ impl Dispatch {
     pub fn get_bstr(&self, name: &str) -> Result<String, String> {
         let v = self.get_prop(name)?;
         if let Some(p) = v.as_bstr() {
-            let s = session_launcher::util::from_wide_ptr(p);
+            let s = uacalm_runtime::util::from_wide_ptr(p);
             unsafe { SysFreeString(p) };
             Ok(s)
         } else {
@@ -495,7 +495,7 @@ pub fn register_task(spec: &TaskSpec<'_>) -> Result<(), String> {
 
     // RegistrationInfo
     let reg = def.get_dispatch("RegistrationInfo")?;
-    reg.put_bstr("Author", "ElevatorManager")?;
+    reg.put_bstr("Author", "UACalm")?;
     reg.put_bstr("Description", &spec.description)?;
     drop(reg);
 
@@ -637,7 +637,7 @@ pub fn security(task: &Dispatch, info: i32) -> Result<String, String> {
         .invoke("GetSecurityDescriptor", &[Variant::i4(info)])
         .map_err(|e| format!("GetSecurityDescriptor: {}", e))?;
     if let Some(p) = v.as_bstr() {
-        let s = session_launcher::util::from_wide_ptr(p);
+        let s = uacalm_runtime::util::from_wide_ptr(p);
         unsafe { SysFreeString(p) };
         Ok(s)
     } else {
@@ -683,7 +683,7 @@ pub const INVALID_ACTIONS: &str = "任务操作数量或触发器与预期不符
 // the COM object before releasing the apartment on the same worker.
 pub struct Reader {
     folder: Dispatch,
-    _com: session_launcher::com::ComGuard,
+    _com: uacalm_runtime::com::ComGuard,
 }
 impl Reader {
     pub fn open() -> Result<Self, String> {
@@ -752,8 +752,8 @@ mod tests {
         connect(&svc).expect("connect");
         let folder = get_root_folder(&svc).expect("GetFolder");
         // Looking up a nonexistent task should fail cleanly (not crash).
-        assert!(get_task(&folder, "ElevatorManager-NoSuchTask-xyz").is_err());
-        assert!(!task_exists("ElevatorManager-NoSuchTask-xyz")
+        assert!(get_task(&folder, "UACalm-NoSuchTask-xyz").is_err());
+        assert!(!task_exists("UACalm-NoSuchTask-xyz")
             .expect("absence must be distinct from query failure"));
     }
 
@@ -799,7 +799,7 @@ mod tests {
         let reg = def
             .get_dispatch("RegistrationInfo")
             .expect("RegistrationInfo");
-        reg.put_bstr("Author", "ElevatorManager").expect("Author");
+        reg.put_bstr("Author", "UACalm").expect("Author");
         reg.put_bstr("Description", "test").expect("Description");
         let pri = def.get_dispatch("Principal").expect("Principal");
         let user = format!(

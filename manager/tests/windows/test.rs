@@ -1,7 +1,7 @@
 //! Windows integration tests for library I/O. No tasks, account changes or token operations.
 #![cfg(test)]
 #![forbid(unsafe_code)]
-use session_launcher::{
+use uacalm_runtime::{
     com,
     record::{self, RecordEntry, StoreFile},
     util,

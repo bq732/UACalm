@@ -129,6 +129,23 @@ fn edge(rect: Rect, p: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
         _ => return None,
     })
 }
+
+const LOGO: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/uacalm.rgba"));
+
+fn title_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("uacalm-logo");
+    if let Some(icon) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return icon;
+    }
+    let icon = ctx.load_texture(
+        "UACalm",
+        egui::ColorImage::from_rgba_unmultiplied([64, 64], LOGO),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, icon.clone()));
+    icon
+}
+
 pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
     let pal = palette(ui);
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -187,19 +204,17 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
             let r = ui.interact(drag, ui.scope_id().with("move"), Sense::click_and_drag());
             let p = ui.painter();
             let logo =
-                Rect::from_center_size(pos2(full.left() + 29., tools.center().y), vec2(26., 26.));
-            p.rect_filled(logo, 6, pal.accent);
-            for dy in [-5., 1.] {
-                let tip = logo.center() + vec2(0., dy);
-                p.add(egui::Shape::line(
-                    vec![tip + vec2(-6., 5.), tip, tip + vec2(6., 5.)],
-                    Stroke::new(2., pal.on_accent),
-                ));
-            }
+                Rect::from_center_size(pos2(full.left() + 29., tools.center().y), vec2(30., 30.));
+            p.image(
+                title_icon(ui.ctx()).id(),
+                logo,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
             p.text(
                 pos2(full.left() + 53., tools.center().y),
                 egui::Align2::LEFT_CENTER,
-                "启动管理",
+                env!("CARGO_BIN_NAME"),
                 egui::FontId::proportional(17.),
                 pal.ink,
             );
@@ -215,6 +230,18 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
 mod tests {
     use super::*;
     use egui::{Context, Event, PointerButton, RawInput, ViewportId};
+
+    #[test]
+    fn title_icon_is_transparent_at_the_edges_and_reused_between_frames() {
+        assert_eq!(env!("CARGO_BIN_NAME"), "UACalm");
+        assert_eq!(LOGO[3], 0);
+        assert_eq!(LOGO[(32 * 64 + 32) * 4 + 3], 255);
+        let ctx = Context::default();
+        let id = title_icon(&ctx).id();
+        ctx.set_visuals(egui::Visuals::light());
+        assert_eq!(title_icon(&ctx).id(), id);
+    }
+
     fn frame(ctx: &Context, max: bool, event: Event) -> Vec<Cmd> {
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 560.))),
