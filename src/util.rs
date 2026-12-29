@@ -1521,8 +1521,8 @@ mod tests {
 
     #[test]
     fn lexical_rules() {
-        assert!(check_rel_lexical(r"原神.lnk").is_ok());
-        assert!(check_rel_lexical(r"工具\notepad.exe").is_ok());
+        assert!(check_rel_lexical(r"磁盘清理.lnk").is_ok());
+        assert!(check_rel_lexical(r"便携版\磁盘检测.exe").is_ok());
         assert!(check_rel_lexical(r"sub/dir/a.lnk").is_ok());
         assert!(check_rel_lexical(r"..\evil.exe").is_err());
         assert!(check_rel_lexical(r"sub\..\..\evil.exe").is_err());
@@ -1536,14 +1536,14 @@ mod tests {
         assert!(check_rel_lexical("  ").is_err());
         assert!(check_rel_lexical("a\"b.exe").is_err());
         assert!(check_rel_lexical("a\nb.exe").is_err());
-        let (name, rel) = split_record_target(r"原神\工具\notepad.exe").unwrap();
-        assert_eq!((name.as_str(), rel.as_str()), ("原神", r"工具\notepad.exe"));
-        let (name, rel) = split_record_target(r"原神/原神.lnk").unwrap();
-        assert_eq!((name.as_str(), rel.as_str()), ("原神", "原神.lnk"));
-        assert!(split_record_target("原神").is_err());
-        assert!(split_record_target(r"原神\").is_err());
-        assert!(split_record_target(r"原神\..\evil.exe").is_err());
-        assert!(split_record_target(r"\原神\x.exe").is_err());
+        let (name, rel) = split_record_target(r"系统工具\便携版\磁盘检测.exe").unwrap();
+        assert_eq!((name.as_str(), rel.as_str()), ("系统工具", r"便携版\磁盘检测.exe"));
+        let (name, rel) = split_record_target(r"系统工具/磁盘清理.lnk").unwrap();
+        assert_eq!((name.as_str(), rel.as_str()), ("系统工具", "磁盘清理.lnk"));
+        assert!(split_record_target("系统工具").is_err());
+        assert!(split_record_target(r"系统工具\").is_err());
+        assert!(split_record_target(r"系统工具\..\evil.exe").is_err());
+        assert!(split_record_target(r"\系统工具\x.exe").is_err());
         assert!(split_record_target(r"..\x.exe").is_err());
     }
 

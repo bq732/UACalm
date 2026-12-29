@@ -789,8 +789,8 @@ mod tests {
 
     #[test]
     fn desktop_shortcut_name_rules() {
-        assert_eq!(desktop_shortcut_name("原神.lnk"), "原神.lnk");
-        assert_eq!(desktop_shortcut_name("工具\\解锁.exe"), "解锁.lnk");
+        assert_eq!(desktop_shortcut_name("磁盘清理.lnk"), "磁盘清理.lnk");
+        assert_eq!(desktop_shortcut_name(r"便携版\磁盘检测.exe"), "磁盘检测.lnk");
         assert_eq!(desktop_shortcut_name("a b/c d.lnk"), "c d.lnk");
     }
 

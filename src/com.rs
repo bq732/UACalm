@@ -700,7 +700,7 @@ mod shell_link_tests {
         create_shortcut(&ShortcutSpec {
             lnk_path: &lnk_s,
             target: r"C:\Windows\System32\notepad.exe",
-            args: "\"原神.lnk\"",
+            args: "\"系统工具\\磁盘清理.lnk\"",
             workdir: Some(r"C:\Windows\System32"),
             icon_path: Some(r"C:\Windows\System32\notepad.exe"),
             icon_index: 0,
@@ -709,7 +709,7 @@ mod shell_link_tests {
         .expect("create_shortcut");
         let sc = resolve_shortcut(&lnk_s).expect("resolve");
         assert!(sc.target.to_lowercase().ends_with("notepad.exe"));
-        assert_eq!(sc.args, "\"原神.lnk\"");
+        assert_eq!(sc.args, "\"系统工具\\磁盘清理.lnk\"");
         assert!(sc.workdir.to_lowercase().contains("system32"));
         assert!(sc.icon_path.to_lowercase().ends_with("notepad.exe"));
         assert_eq!(sc.icon_index, 0);

@@ -3,9 +3,9 @@
 //!
 //! Usage:
 //!   SessionTrigger.exe <记录名>\<relative target under records\<记录名>>
-//!   SessionTrigger.exe 原神\原神.lnk
-//!   SessionTrigger.exe 原神\工具\notepad.exe
-//!   SessionTrigger.exe 原神                  (lists that record's targets)
+//!   SessionTrigger.exe "系统工具\磁盘清理.lnk"
+//!   SessionTrigger.exe "系统工具\便携版\磁盘检测.exe"
+//!   SessionTrigger.exe "系统工具"             (lists that record's targets)
 //!
 //! One shared executable in `<program dir>\runtime`. The single argument is a relative
 //! path whose root segment is the record name directly (no `records\` prefix); the
@@ -51,7 +51,17 @@ fn fail(code: i32, text: &str) -> ! {
 }
 
 fn usage_text() -> String {
-    "用法: SessionTrigger.exe <记录名>\\<相对于记录目录的路径>\n例如:\n  SessionTrigger.exe 原神\\原神.lnk\n  SessionTrigger.exe 原神\\工具\\notepad.exe\n\n根路径直接写记录名（不需要 records\\ 前缀）；只填记录名可列出该记录当前可用目标。".to_string()
+    r#"SessionTrigger.exe "<记录名>\<相对于记录目录的路径>"
+
+以「系统工具」记录为例，运行快捷方式或子目录中的程序
+  SessionTrigger.exe "系统工具\磁盘清理.lnk"
+  SessionTrigger.exe "系统工具\便携版\磁盘检测.exe"
+
+只填记录名可列出当前可用目标
+  SessionTrigger.exe "系统工具"
+
+路径从记录名开始，无需添加 records\ 前缀。"#
+        .to_string()
 }
 
 fn list_text(name: &str) -> Result<String, String> {

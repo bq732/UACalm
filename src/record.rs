@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn names_and_ids_are_strict() {
-        assert!(name_error("原神").is_none());
+        assert!(name_error("系统工具").is_none());
         assert!(name_error("a b").is_none());
         for bad in ["", " a", "a.", "a/b", "a|b", "NUL", "CON.txt"] {
             assert!(name_error(bad).is_some(), "{bad}");
@@ -242,8 +242,8 @@ mod tests {
         assert!(valid_launch_key(&"ab".repeat(32)));
         assert!(!valid_launch_key("xyz"));
         assert_eq!(
-            key_path(Path::new(r"C:/app/runtime"), "原神"),
-            Path::new(r"C:/app/runtime/keys/原神.key")
+            key_path(Path::new(r"C:/app/runtime"), "系统工具"),
+            Path::new(r"C:/app/runtime/keys/系统工具.key")
         );
     }
 
