@@ -8,6 +8,12 @@ use egui::{
 const HEIGHT: f32 = 48.;
 const BUTTON: f32 = 46.;
 const BORDER: f32 = 5.;
+const TOOL_GAP: f32 = 12.;
+pub(super) const THEME_BUTTON: egui::Vec2 = vec2(82., 32.);
+
+fn theme_left(window_buttons_left: f32) -> f32 {
+    window_buttons_left - TOOL_GAP - THEME_BUTTON.x
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Minimize,
@@ -131,7 +137,7 @@ fn edge(rect: Rect, p: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
 }
 
 /// Use the current client size, including during synchronous Windows resize
-/// messages. The job and protection indicators in the caption are plain text.
+/// messages. Leave the theme button and window controls to egui.
 pub(super) fn hit_test(size: egui::Vec2, pos: Pos2, maximized: bool) -> Option<u32> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
@@ -156,7 +162,7 @@ pub(super) fn hit_test(size: egui::Vec2, pos: Pos2, maximized: bool) -> Option<u
         }
     }
     let border = if maximized { 0. } else { BORDER };
-    (pos.y < HEIGHT && pos.x < size.x - border - 3. * BUTTON).then_some(HTCAPTION)
+    (pos.y < HEIGHT && pos.x < theme_left(size.x - border - 3. * BUTTON)).then_some(HTCAPTION)
 }
 
 const LOGO: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/uacalm.rgba"));
@@ -216,7 +222,7 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
             }
             let tools = Rect::from_min_max(
                 pos2(right - 390., top + 8.),
-                pos2(right - 12., top + HEIGHT - 8.),
+                pos2(right - TOOL_GAP, top + HEIGHT - 8.),
             );
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -246,7 +252,7 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
             }
             let drag = Rect::from_min_max(
                 pos2(full.left() + border, top + border),
-                pos2(right, top + HEIGHT),
+                pos2(theme_left(right), top + HEIGHT),
             );
             let r = ui.interact(drag, ui.scope_id().with("move"), Sense::click_and_drag());
             if r.double_clicked() {
@@ -323,14 +329,14 @@ mod tests {
         }
     }
     #[test]
-    fn native_drag_includes_old_theme_button_but_excludes_window_controls() {
+    fn native_drag_stops_before_the_theme_and_window_buttons() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTTOPLEFT};
         let size = vec2(900., 560.);
         for max in [true, false] {
-            for x in [20., 160., 704.] {
+            for x in [20., 160., 660.] {
                 assert_eq!(hit_test(size, pos2(x, 24.), max), Some(HTCAPTION));
             }
-            for x in [780., 826., 872.] {
+            for x in [670., 704., 744., 780., 826., 872.] {
                 assert_eq!(hit_test(size, pos2(x, 24.), max), None);
             }
             assert_eq!(hit_test(size, pos2(200., HEIGHT), max), None);

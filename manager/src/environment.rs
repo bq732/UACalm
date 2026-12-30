@@ -248,7 +248,7 @@ impl App {
         if self.store.theme == mode {
             return;
         }
-        self.run_job("正在保存主题", move |store| {
+        self.run_job(jobs::Progress::SaveTheme, move |store| {
             let result = store.save_theme(mode);
             move |app: &mut App| {
                 if let Err(e) = result {
@@ -256,13 +256,11 @@ impl App {
                 }
             }
         });
-        if let Some(job) = self.job.as_mut() {
-            job.allow_theme = true;
-        }
     }
     fn reload_manifest(&mut self) {
         self.environment.reload = false;
-        self.run_job("正在核对清单", move |_| {
+        // A save also triggers a file notification. Don't flash a busy state on re-read.
+        self.run_job(jobs::Progress::CheckManifest, move |_| {
             let result = ops::check_layout().and_then(|_| Store::load());
             let recoverable =
                 result.is_err() && ops::check_layout().is_ok() && store::backup().is_ok();

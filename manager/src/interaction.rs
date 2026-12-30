@@ -155,8 +155,11 @@ impl App {
     }
 
     pub(super) fn modal_open(&self) -> bool {
-        self.job.is_some()
-            || self.confirm.is_some()
+        self.job.is_some() || self.dialog_open()
+    }
+
+    pub(super) fn dialog_open(&self) -> bool {
+        self.confirm.is_some()
             || self.delete_dialog.is_some()
             || self.shortcut_dialog.is_some()
     }

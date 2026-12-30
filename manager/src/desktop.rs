@@ -793,6 +793,8 @@ fn display_test() {
         }
         let s = driver.state.as_ref().unwrap();
         assert_eq!(hit(150, 22), HTCAPTION);
+        let theme = s.app.appearance.button_rect.unwrap().center() * driver.ctx.pixels_per_point();
+        assert_ne!(hit(theme.x as i32, theme.y as i32), HTCAPTION);
         let size = s.window.inner_size();
         assert_eq!(s.window.is_maximized(), step == sizes.len());
         if step != sizes.len() {

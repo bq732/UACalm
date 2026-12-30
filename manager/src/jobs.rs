@@ -4,9 +4,21 @@ use super::*;
 use std::{sync::mpsc, thread::JoinHandle};
 
 type Finish = Box<dyn FnOnce(&mut App) + Send>;
+#[derive(Clone, Copy)]
+pub(super) enum Progress {
+    Visible(&'static str),
+    SaveTheme,
+    CheckManifest,
+}
+
+impl From<&'static str> for Progress {
+    fn from(label: &'static str) -> Self {
+        Self::Visible(label)
+    }
+}
+
 pub(super) struct Job {
-    pub allow_theme: bool,
-    pub label: &'static str,
+    pub progress: Progress,
     result: mpsc::Receiver<(Store, Finish)>,
     worker: Option<JoinHandle<()>>,
 }
@@ -20,10 +32,7 @@ impl Drop for Job {
     }
 }
 impl App {
-    pub(super) fn saving_theme(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| j.allow_theme)
-    }
-    pub(super) fn run_job<F, C>(&mut self, label: &'static str, work: F)
+    pub(super) fn run_job<F, C>(&mut self, progress: impl Into<Progress>, work: F)
     where
         F: FnOnce(&mut Store) -> C + Send + 'static,
         C: FnOnce(&mut App) + Send + 'static,
@@ -44,8 +53,7 @@ impl App {
             wake.send();
         });
         self.job = Some(Job {
-            label,
-            allow_theme: false,
+            progress: progress.into(),
             result,
             worker: Some(worker),
         });

@@ -116,6 +116,10 @@ impl Appearance {
     }
     fn update_palette(&mut self, ctx: &egui::Context, system_dark: bool, enabled: bool) {
         let dark = self.mode.dark(system_dark);
+        // Auto and a fixed mode can resolve to the same colors. Only the button changes.
+        if self.applied == Some((dark, enabled)) {
+            return;
+        }
         let previous = self.applied.replace((dark, enabled));
         if previous.map(|p| p.0) != Some(dark) {
             crate::theme::install(ctx, dark);
@@ -177,7 +181,7 @@ impl Appearance {
             Mode::Dark => crate::theme::icon_text("\u{E708}", self.mode.name()),
         };
         let response = ui
-            .add_sized([82., 32.], egui::Button::new(label))
+            .add_sized(crate::caption::THEME_BUTTON, egui::Button::new(label))
             .on_hover_text(format!(
                 "深浅主题 · 自动跟随 Windows 应用模式\n点击切换到{}",
                 self.mode.next().name()
@@ -321,6 +325,8 @@ mod tests {
             (Mode::Auto, false, true, Some(false)),
             (Mode::Light, false, true, None),
             (Mode::Dark, true, true, Some(true)),
+            (Mode::Auto, true, true, None),
+            (Mode::Dark, true, true, None),
             (Mode::Auto, true, true, None),
             (Mode::Auto, false, true, Some(false)),
             (Mode::Auto, false, false, None),
