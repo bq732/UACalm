@@ -154,11 +154,27 @@ fn read_theme<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThemeMode, D::Er
         .unwrap_or_default())
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowLayout {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+fn read_window<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WindowLayout>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<WindowLayout>(value)
+        .ok()
+        .filter(|w| w.width > 0 && w.height > 0))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Store {
     pub version: u32,
     #[serde(default, deserialize_with = "read_theme")]
     pub theme: ThemeMode,
+    #[serde(default, deserialize_with = "read_window", skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowLayout>,
     pub records: Vec<Record>,
     #[serde(skip)]
     pub loaded: Option<String>,
@@ -169,6 +185,7 @@ impl Default for Store {
         Store {
             version: STORE_FORMAT,
             theme: ThemeMode::Auto,
+            window: None,
             records: Vec::new(),
             loaded: None,
         }
@@ -207,10 +224,15 @@ impl Store {
         self.check_unchanged_at(&store_path())
     }
 
-    /// Update only the top-level preference. Preserve unfamiliar record fields and
+    /// Update only changed display preferences. Preserve unfamiliar record fields and
     /// the last recovery snapshot, even while a record has a pending operation.
-    pub fn save_theme(&mut self, mode: ThemeMode) -> Result<(), String> {
-        if self.theme == mode {
+    pub fn save_preferences(
+        &mut self,
+        mode: ThemeMode,
+        window: Option<WindowLayout>,
+    ) -> Result<(), String> {
+        let window = window.or(self.window);
+        if self.theme == mode && self.window == window {
             return Ok(());
         }
         self.validate()?;
@@ -221,7 +243,12 @@ impl Store {
                 .map_err(err)?,
             None => serde_json::to_value(&*self).map_err(err)?,
         };
-        json["theme"] = serde_json::to_value(mode).map_err(err)?;
+        if self.theme != mode {
+            json["theme"] = serde_json::to_value(mode).map_err(err)?;
+        }
+        if self.window != window {
+            json["window"] = serde_json::to_value(window).map_err(err)?;
+        }
         let new = serde_json::to_string_pretty(&json).map_err(err)?;
         let path = store_path();
         write_atomic_prepared(&path, new.as_bytes(), |tmp| {
@@ -230,6 +257,7 @@ impl Store {
             self.check_unchanged_at(&path)
         })?;
         self.theme = mode;
+        self.window = window;
         self.loaded = Some(new);
         Ok(())
     }

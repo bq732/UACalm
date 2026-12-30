@@ -1,7 +1,9 @@
 //! Present complete alpha-preserving frames on local and remote desktops.
 mod layout;
-use self::layout::Layout;
-use super::{appearance::set_dwm, software::Canvas, App};
+use super::{
+    appearance::set_dwm, environment::Background, software::Canvas, store::WindowLayout as Layout,
+    App,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -77,10 +79,9 @@ fn create_window(
 }
 
 struct Driver {
-    wake: Wake,
+    pending: Option<App>,
     background: bool,
     viewport: egui::ViewportBuilder,
-    saved: Option<Layout>,
     ctx: egui::Context,
     next: Option<Instant>,
     state: Option<State>,
@@ -160,21 +161,25 @@ impl Driver {
             }
         });
         Self {
-            wake,
+            pending: Some(App::new(&ctx, wake)),
             background: true,
             ctx,
             viewport: viewport.with_transparent(true).with_visible(false),
-            saved: if cfg!(test) { None } else { Layout::load() },
             next: None,
             state: None,
         }
     }
-}
-impl ApplicationHandler<Event> for Driver {
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.state.is_some() {
+    fn open_when_ready(&mut self, events: &ActiveEventLoop) {
+        let Some(app) = self.pending.as_mut() else {
+            return;
+        };
+        // Use the same checked manifest as the editor. The worker wakes this
+        // event loop on completion, before we size or show the first frame.
+        if app.job.is_some() && !app.collect_job() {
             return;
         }
+        let mut app = self.pending.take().unwrap();
+        let saved = app.store.window;
         let ctx = &self.ctx;
         let mut builder = self.viewport.clone();
         if let Some(m) = events
@@ -184,7 +189,7 @@ impl ApplicationHandler<Event> for Driver {
             let size = m.size();
             builder = layout::centered(
                 builder,
-                self.saved,
+                saved,
                 [size.width, size.height],
                 m.scale_factor() as f32,
             );
@@ -194,7 +199,7 @@ impl ApplicationHandler<Event> for Driver {
             return;
         };
         let startup = window_hwnd(&window).map(Startup::begin);
-        if self.saved.is_some_and(|layout| layout.maximized) {
+        if saved.is_some_and(|layout| layout.maximized) {
             window.set_maximized(true);
         }
         let input = egui_winit::State::new(
@@ -207,7 +212,7 @@ impl ApplicationHandler<Event> for Driver {
         );
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, ctx, &window, true);
-        let app = App::new(ctx, &window, self.wake.clone());
+        app.appearance.attach(ctx, &window);
         let mut state = State {
             window,
             input,
@@ -219,6 +224,11 @@ impl ApplicationHandler<Event> for Driver {
         state.draw(ctx, events);
         self.state = Some(state);
     }
+}
+impl ApplicationHandler<Event> for Driver {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        self.open_when_ready(events);
+    }
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
         match event {
             Event::Paint(at) => self.next = Some(self.next.map_or(at, |old| old.min(at))),
@@ -226,6 +236,9 @@ impl ApplicationHandler<Event> for Driver {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.pending.is_some() && self.background {
+            self.open_when_ready(events);
+        }
         if self.next.is_some_and(|at| at <= Instant::now()) {
             self.next = None;
             if let Some(s) = &self.state {
@@ -236,10 +249,18 @@ impl ApplicationHandler<Event> for Driver {
         if let Some(state) = self.state.as_mut() {
             if self.background || state.app.deadline().is_some_and(|t| t <= Instant::now()) {
                 self.background = false;
-                if state.app.background(&self.ctx)
-                    && (state.info.close_requested() || state.window.is_minimized() != Some(true))
-                {
-                    state.window.request_redraw();
+                if !state.app.can_save_preferences() {
+                    // Sample before a successful retry can re-enable writes.
+                    state.observe_window();
+                }
+                match state.app.background(&self.ctx) {
+                    // A minimized window may not receive another repaint. Deliver
+                    // the deferred close just like a native close request.
+                    Background::Close => state.request_close(&self.ctx, events),
+                    Background::Repaint if state.window.is_minimized() != Some(true) => {
+                        state.window.request_redraw();
+                    }
+                    _ => {}
                 }
             }
             next = next.into_iter().chain(state.app.deadline()).min();
@@ -253,10 +274,7 @@ impl ApplicationHandler<Event> for Driver {
         }
         match event {
             WindowEvent::Destroyed => events.exit(),
-            WindowEvent::CloseRequested => {
-                s.info.events.push(egui::ViewportEvent::Close);
-                s.draw(&self.ctx, events);
-            }
+            WindowEvent::CloseRequested => s.request_close(&self.ctx, events),
             WindowEvent::RedrawRequested => {
                 s.draw(&self.ctx, events);
                 if s.app.resume_deferred() {
@@ -264,6 +282,9 @@ impl ApplicationHandler<Event> for Driver {
                 }
             }
             _ => {
+                if matches!(event, WindowEvent::Resized(_)) && s.startup.is_none() {
+                    s.observe_window();
+                }
                 if matches!(event, WindowEvent::Focused(true)) {
                     s.app.focus_refresh()
                 }
@@ -280,9 +301,23 @@ impl ApplicationHandler<Event> for Driver {
     }
 }
 impl State {
+    fn request_close(&mut self, ctx: &egui::Context, events: &ActiveEventLoop) {
+        self.info.events.push(egui::ViewportEvent::Close);
+        self.draw(ctx, events);
+    }
+
+    fn observe_window(&mut self) {
+        if let Some(layout) = window_hwnd(&self.window).and_then(Layout::capture) {
+            self.app.observe_window(layout);
+        }
+    }
+
     fn draw(&mut self, ctx: &egui::Context, events: &ActiveEventLoop) {
         let size = self.window.inner_size();
         let close = self.info.close_requested();
+        if close {
+            self.observe_window();
+        }
         if !close
             && (size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true))
         {
@@ -301,11 +336,6 @@ impl State {
         );
         let mut root = out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap();
         if close && !root.commands.contains(&egui::ViewportCommand::CancelClose) {
-            if !cfg!(test) {
-                if let Some(layout) = window_hwnd(&self.window).and_then(Layout::capture) {
-                    layout.save();
-                }
-            }
             out.textures_delta.clear();
             events.exit();
             return;
@@ -359,6 +389,7 @@ impl State {
                     self.canvas.exchange(&mut slot.pixels);
                 });
                 if let Some(startup) = self.startup.take() {
+                    self.observe_window();
                     startup.reveal();
                 }
             } else {
@@ -745,13 +776,30 @@ fn display_test() {
             .with_decorations(false),
     );
     // Simulate a previous maximized session without reading or changing the user's preferences.
-    driver.saved = Layout::decode([1000, 640, 1]);
+    let saved = Layout {
+        width: 1000,
+        height: 640,
+        maximized: true,
+    };
+    driver
+        .pending
+        .as_mut()
+        .unwrap()
+        .run_job("测试加载", move |store| {
+            store.window = Some(saved);
+            |_: &mut App| {}
+        });
     let timeout = Some(Duration::from_millis(80));
-    events.pump_app_events(timeout, &mut driver);
+    for _ in 0..10 {
+        events.pump_app_events(timeout, &mut driver);
+        if driver.state.is_some() {
+            break;
+        }
+    }
     let state = driver.state.as_ref().unwrap();
     assert!(state.startup.is_none() && state.window.is_maximized());
     let hwnd = window_hwnd(&state.window).unwrap();
-    assert_eq!(Layout::capture(hwnd), driver.saved);
+    assert_eq!(Layout::capture(hwnd), Some(saved));
     let hit = |x: i32, y: i32| {
         use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
         let mut pt = POINT { x, y };
@@ -769,7 +817,13 @@ fn display_test() {
     }
     let restored = &driver.state.as_ref().unwrap().window;
     assert_eq!(restored.inner_size(), PhysicalSize::new(1000, 640));
-    assert_eq!(Layout::capture(hwnd), Layout::decode([1000, 640, 0]));
+    assert_eq!(
+        Layout::capture(hwnd),
+        Some(Layout {
+            maximized: false,
+            ..saved
+        })
+    );
     let screen = restored.primary_monitor().unwrap().size();
     let position = restored.outer_position().unwrap();
     assert!((2 * position.x + 1000 - screen.width as i32).abs() <= 2);
@@ -908,4 +962,20 @@ fn display_test() {
         state.app.page, 42,
         "background completion required a redraw"
     );
+    assert_eq!(state.app.store.window, Some(saved));
+    assert!(!state.app.environment.preferences_pending());
+    let state = driver.state.as_mut().unwrap();
+    state.app.close_pending = true;
+    state
+        .app
+        .run_job("测试关闭", |_| |app: &mut App| app.page = 43);
+    for _ in 0..10 {
+        let status = events.pump_app_events(timeout, &mut driver);
+        if let winit::platform::pump_events::PumpStatus::Exit(0) = status {
+            assert_eq!(driver.state.as_ref().unwrap().app.page, 43);
+            println!("deferred close while minimized verified");
+            return;
+        }
+    }
+    panic!("minimized window did not close after the background job");
 }

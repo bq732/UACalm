@@ -2,6 +2,7 @@
 //! independently of the window's redraw rate (including when minimized).
 use super::*;
 use crate::changes::{Changes, Listener};
+use crate::store::{ThemeMode, WindowLayout};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -9,6 +10,13 @@ use std::{
 
 const BACKSTOP: Duration = Duration::from_secs(60);
 const ACCOUNTS: Duration = Duration::from_secs(30);
+
+pub(super) enum Background {
+    Idle,
+    Repaint,
+    Close,
+}
+
 #[derive(Default)]
 pub(super) struct Environment {
     directory: Option<Listener>,
@@ -21,7 +29,10 @@ pub(super) struct Environment {
     users_due: Option<Instant>,
     deferred: bool,
     reload: bool,
-    theme_due: Option<Instant>,
+    theme_due: Option<(Instant, ThemeMode)>,
+    initial_window: Option<WindowLayout>,
+    observed_window: Option<WindowLayout>,
+    pending_window: Option<WindowLayout>,
     last_focus: Option<Instant>,
     active: bool,
 }
@@ -33,6 +44,13 @@ impl Environment {
     }
     pub fn theme_pending(&self) -> bool {
         self.theme_due.is_some()
+    }
+    pub fn preferences_pending(&self) -> bool {
+        self.theme_pending() || self.pending_window.is_some()
+    }
+    fn discard_preferences(&mut self) {
+        self.theme_due = None;
+        self.pending_window = None;
     }
     fn events(&mut self, wake: &desktop::Wake) -> Changes {
         let now = Instant::now();
@@ -93,7 +111,7 @@ impl App {
         self.local_users.clear();
         self.environment.reload = false;
         self.environment.deferred = false;
-        self.environment.theme_due = None;
+        self.environment.discard_preferences();
         self.policy_cache.clear();
         self.recoverable = false;
         self.selected = None;
@@ -182,7 +200,7 @@ impl App {
                 if env.users.is_none() {
                     add(env.users_due)
                 }
-                add(env.theme_due);
+                add(env.theme_due.map(|(at, _)| at));
             } else if !self.modal_open() {
                 add(env.retry_at)
             }
@@ -227,31 +245,79 @@ impl App {
         }
         self.wake.send();
     }
-    fn can_save_theme(&self) -> bool {
+    pub(super) fn can_save_preferences(&self) -> bool {
         self.writer.is_some() && self.env_error.is_empty() && !self.environment.deferred
     }
+    pub(super) fn observe_window(&mut self, current: WindowLayout) {
+        let writable = self.can_save_preferences();
+        let env = &mut self.environment;
+        let initial = *env.initial_window.get_or_insert(current);
+        let previous = env.observed_window.replace(current);
+        // Keep observing during protection so a later close or maximize cannot
+        // accidentally include a resize made while writes were suspended.
+        if !writable {
+            env.discard_preferences();
+            return;
+        }
+        let Some(previous) = previous else {
+            if self.store.window.is_none() {
+                env.pending_window = Some(initial);
+            }
+            return;
+        };
+        if current == previous {
+            return;
+        }
+        let mut next = env.pending_window.or(self.store.window).unwrap_or(initial);
+        if current.width != previous.width {
+            next.width = current.width;
+        }
+        if current.height != previous.height {
+            next.height = current.height;
+        }
+        if current.maximized != previous.maximized {
+            next.maximized = current.maximized;
+        }
+        env.pending_window = (Some(next) != self.store.window).then_some(next);
+    }
     pub(super) fn save_theme_setting(&mut self) {
-        if self.can_save_theme() {
+        if self.can_save_preferences() {
             // Only the last explicit click in a burst needs durable storage.
-            self.environment.theme_due = Some(Instant::now() + Duration::from_millis(160));
+            self.environment.theme_due = Some((
+                Instant::now() + Duration::from_millis(160),
+                self.appearance.mode(),
+            ));
             self.wake.send();
+        } else {
+            self.environment.discard_preferences();
         }
     }
-    pub(super) fn flush_theme(&mut self) {
-        if self.job.is_some()
-            || self.environment.theme_due.take().is_none()
-            || !self.can_save_theme()
-        {
+    fn flush_preferences(&mut self) {
+        if !self.can_save_preferences() {
+            self.environment.discard_preferences();
             return;
         }
-        let mode = self.appearance.mode();
-        if self.store.theme == mode {
+        if self.job.is_some() {
             return;
         }
-        self.run_job(jobs::Progress::SaveTheme, move |store| {
-            let result = store.save_theme(mode);
+        let mode = self
+            .environment
+            .theme_due
+            .take()
+            .map_or(self.store.theme, |(_, mode)| mode);
+        let window = if self.close_pending {
+            self.environment.pending_window.take()
+        } else {
+            None
+        };
+        if self.store.theme == mode && window.is_none() {
+            return;
+        }
+        self.run_job(jobs::Progress::SavePreferences, move |store| {
+            let result = store.save_preferences(mode, window);
             move |app: &mut App| {
                 if let Err(e) = result {
+                    app.close_pending = false;
                     app.warn(&format!("保存界面设置失败：{e}"))
                 }
             }
@@ -277,7 +343,6 @@ impl App {
                 Err(e) => {
                     app.env_error = e;
                     app.environment.deferred = false;
-                    app.environment.theme_due = None;
                     app.recoverable = recoverable;
                     app.environment.retry();
                 }
@@ -285,19 +350,29 @@ impl App {
         })
     }
 
-    pub(super) fn background(&mut self, ctx: &egui::Context) -> bool {
-        let mut repaint = self.collect_job();
+    pub(super) fn background(&mut self, ctx: &egui::Context) -> Background {
+        let finished = self.collect_job();
+        if !self.can_save_preferences() {
+            self.environment.discard_preferences();
+        }
         if self.close_pending && self.job.is_none() {
-            self.flush_theme();
+            self.flush_preferences();
             if self.job.is_none() {
                 self.close_pending = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return true;
+                return Background::Close;
             }
         }
-        if !self.environment.active {
-            return repaint;
+        if self.poll_changes(ctx) || finished {
+            Background::Repaint
+        } else {
+            Background::Idle
         }
+    }
+    fn poll_changes(&mut self, ctx: &egui::Context) -> bool {
+        if !self.environment.active {
+            return false;
+        }
+        let mut repaint = false;
         let changes = self.environment.events(&self.wake);
         if changes.appearance {
             self.appearance.settings_changed();
@@ -366,9 +441,9 @@ impl App {
         if self
             .environment
             .theme_due
-            .is_some_and(|t| Instant::now() >= t)
+            .is_some_and(|(t, _)| Instant::now() >= t)
         {
-            self.flush_theme();
+            self.flush_preferences();
         }
         if self.resume_deferred() {
             self.reload_manifest();
@@ -422,6 +497,9 @@ impl App {
         self.environment.deferred = false;
         let old = self.selected_record().cloned();
         self.appearance.apply_saved_mode(latest.theme);
+        if latest.window != self.store.window {
+            self.environment.pending_window = None;
+        }
         self.search.clear();
         self.store = latest;
         let selected = self.selected_record().cloned();
@@ -440,32 +518,70 @@ impl App {
     }
 }
 #[test]
-fn theme_writes_require_the_writer_lock_and_a_ready_manifest() {
+fn protected_preferences_do_not_leak_into_later_saves() {
     let mut app = App::empty();
-    app.appearance.apply_saved_mode(store::ThemeMode::Dark);
-    assert!(!app.can_save_theme());
+    let initial = WindowLayout {
+        width: 1200,
+        height: 780,
+        maximized: false,
+    };
+    let resized = WindowLayout {
+        width: 1500,
+        height: 900,
+        ..initial
+    };
+    let zoomed = WindowLayout {
+        maximized: true,
+        ..resized
+    };
+    app.store.window = Some(initial);
+    app.observe_window(initial);
+    app.appearance.apply_saved_mode(ThemeMode::Dark);
+    assert!(!app.can_save_preferences());
+    app.observe_window(resized);
     app.save_theme_setting();
+    assert!(!app.environment.preferences_pending());
     app.writer = Some(store::writer_lock().unwrap());
     app.env_error = "写入已暂停".into();
-    assert!(!app.can_save_theme());
+    assert!(!app.can_save_preferences());
+    app.observe_window(zoomed);
     app.save_theme_setting();
+    assert!(!app.environment.preferences_pending());
     app.env_error.clear();
     app.environment.deferred = true;
-    assert!(!app.can_save_theme());
+    assert!(!app.can_save_preferences());
+    app.observe_window(resized);
     app.save_theme_setting();
-    assert_eq!(app.appearance.mode(), store::ThemeMode::Dark);
-    assert_eq!(app.store.theme, store::ThemeMode::Auto);
+    assert_eq!(app.appearance.mode(), ThemeMode::Dark);
+    assert_eq!(app.store.theme, ThemeMode::Auto);
+    assert_eq!(app.store.window, Some(initial));
     assert!(app.store.loaded.is_none());
     app.environment.deferred = false;
-    assert!(app.can_save_theme());
+    assert!(app.can_save_preferences());
+    app.observe_window(resized);
+    assert!(!app.environment.preferences_pending());
+    app.close_pending = true;
+    app.flush_preferences();
+    assert!(app.job.is_none());
+
+    // Maximizing after recovery must preserve the original normal dimensions.
+    app.observe_window(zoomed);
+    assert_eq!(
+        app.environment.pending_window,
+        Some(WindowLayout {
+            maximized: true,
+            ..initial
+        })
+    );
+    assert!(!app.environment.theme_pending());
     for _ in 0..120 {
         app.save_theme_setting();
     }
     assert!(app.environment.theme_pending());
     assert!(app.job.is_none());
     app.environment.deferred = true;
-    app.flush_theme();
-    assert!(!app.environment.theme_pending() && app.job.is_none());
+    app.flush_preferences();
+    assert!(!app.environment.preferences_pending() && app.job.is_none());
     assert!(app.store.loaded.is_none());
 }
 

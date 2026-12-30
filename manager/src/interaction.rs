@@ -144,7 +144,7 @@ impl App {
             Destination::Close => {
                 self.new_form = None;
                 self.edit = None;
-                if self.environment.theme_pending() {
+                if self.environment.preferences_pending() {
                     self.close_pending = true;
                     self.wake.send();
                 } else {
@@ -166,7 +166,7 @@ impl App {
 
     pub(super) fn window_events(&mut self, ctx: &egui::Context) {
         let close = ctx.input(|i| i.viewport().close_requested());
-        if close && !self.dirty() && (self.job.is_some() || self.environment.theme_pending()) {
+        if close && !self.dirty() && (self.job.is_some() || self.environment.preferences_pending()) {
             self.close_pending = true;
             self.wake.send();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

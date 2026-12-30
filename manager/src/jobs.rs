@@ -7,7 +7,7 @@ type Finish = Box<dyn FnOnce(&mut App) + Send>;
 #[derive(Clone, Copy)]
 pub(super) enum Progress {
     Visible(&'static str),
-    SaveTheme,
+    SavePreferences,
     CheckManifest,
 }
 
@@ -282,12 +282,8 @@ fn closing_while_busy_finishes_the_write_and_reissues_close() {
     release.send(()).unwrap();
     while app.close_pending {
         rx.recv_timeout(std::time::Duration::from_secs(4)).unwrap();
-        app.background(&ctx);
+        let result = app.background(&ctx);
+        assert_eq!(matches!(result, environment::Background::Close), !app.close_pending);
     }
     assert_eq!(app.page, 3);
-    let mut out = ctx.run_ui(Default::default(), |_| {});
-    assert!(out.viewport_output[&egui::ViewportId::ROOT]
-        .commands
-        .contains(&egui::ViewportCommand::Close));
-    out.textures_delta.clear();
 }

@@ -704,22 +704,83 @@ fn saved_pair() -> Store {
     s
 }
 
+const WINDOW: store::WindowLayout = store::WindowLayout {
+    width: 1222,
+    height: 789,
+    maximized: true,
+};
+
 #[test]
-fn rejected_layout_prevents_theme_creation_and_replacement() {
+fn rejected_layout_prevents_preference_creation_and_replacement() {
     use store::ThemeMode::*;
     let mut s = fixture();
     db(|m| m.fail = Some("layout"));
-    assert!(s.save_theme(Dark).is_err());
+    assert!(s.save_preferences(Dark, None).is_err());
+    assert!(s.save_preferences(Auto, Some(WINDOW)).is_err());
     assert_eq!(s.theme, Auto);
+    assert_eq!(s.window, None);
     assert!(fs::read_dir(store::root()).unwrap().next().is_none());
 
     db(|m| m.fail = None);
     create_record(&mut s, request(true, false)).unwrap();
     let before = fs::read(store::store_path()).unwrap();
     db(|m| m.fail = Some("layout"));
-    assert!(s.save_theme(Light).is_err());
+    assert!(s.save_preferences(Light, None).is_err());
+    assert!(s.save_preferences(Dark, Some(WINDOW)).is_err());
     assert_eq!(s.theme, Auto);
+    assert_eq!(s.window, None);
     assert_eq!(fs::read(store::store_path()).unwrap(), before);
+}
+
+#[test]
+fn window_and_theme_share_a_manifest_without_changing_the_recovery_snapshot() {
+    use store::ThemeMode::*;
+    let mut s = fixture();
+    assert_eq!(s.window, None);
+    s.save_preferences(Auto, Some(WINDOW)).unwrap();
+    let mut s = Store::load().unwrap();
+    assert!(s.records.is_empty());
+    assert_eq!(s.window, Some(WINDOW));
+    let json: serde_json::Value = serde_json::from_str(s.loaded.as_ref().unwrap()).unwrap();
+    assert_eq!(json["window"], serde_json::json!({"width":1222,"height":789,"maximized":true}));
+    s.save_preferences(Dark, None).unwrap();
+    create_record(&mut s, request(true, false)).unwrap();
+    let mut s = Store::load().unwrap();
+    assert_eq!(s.window, Some(WINDOW));
+    assert_eq!(s.theme, Dark);
+    let backup = store::store_path().with_extension("json.bak");
+    let original = fs::read(&backup).unwrap();
+    let restored = store::WindowLayout { maximized: false, ..WINDOW };
+    s.save_preferences(s.theme, Some(restored)).unwrap();
+    let saved = Store::load().unwrap();
+    assert_eq!(saved.window, Some(restored));
+    assert_eq!(saved.theme, Dark);
+    s.save_preferences(Light, Some(WINDOW)).unwrap();
+    let saved = Store::load().unwrap();
+    assert_eq!(saved.window, Some(WINDOW));
+    assert_eq!(saved.theme, Light);
+    assert_eq!(saved.records, s.records);
+    assert_eq!(fs::read(&backup).unwrap(), original);
+}
+
+#[test]
+fn missing_or_malformed_window_does_not_block_records() {
+    let s = saved_pair();
+    let mut json = serde_json::to_value(&s).unwrap();
+    assert!(json.get("window").is_none());
+    assert_eq!(Store::load().unwrap().window, None);
+    for value in [
+        "null", "false", "123", "{}",
+        r#"{"width":0,"height":800,"maximized":true}"#,
+        r#"{"width":900,"height":-1,"maximized":false}"#,
+        r#"{"width":900,"height":630,"maximized":2}"#,
+    ] {
+        json["window"] = serde_json::from_str(value).unwrap();
+        fs::write(store::store_path(), json.to_string()).unwrap();
+        let reopened = Store::load().unwrap();
+        assert_eq!(reopened.window, None);
+        assert_eq!(reopened.records, s.records);
+    }
 }
 
 #[test]
@@ -727,7 +788,7 @@ fn theme_persists_before_first_record_and_survives_task_changes() {
     use store::ThemeMode::*;
     let mut s = fixture();
     assert_eq!(s.theme, Auto);
-    s.save_theme(Dark).unwrap();
+    s.save_preferences(Dark, None).unwrap();
     assert_eq!(fs::read_dir(store::root()).unwrap().count(), 1);
     let mut s = Store::load().unwrap();
     assert_eq!(s.theme, Dark);
@@ -737,7 +798,7 @@ fn theme_persists_before_first_record_and_survives_task_changes() {
     let original = fs::read(&backup).unwrap();
     reset();
     for (mode, value) in [(Light, "light"), (Auto, "auto"), (Dark, "dark")] {
-        s.save_theme(mode).unwrap();
+        s.save_preferences(mode, None).unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store::store_path()).unwrap()).unwrap();
         assert_eq!(json["theme"], value);
@@ -761,20 +822,20 @@ fn rapid_theme_changes_preserve_the_snapshot_and_external_updates(){
     let backup=store::store_path().with_extension("json.bak");
     let stable=fs::read(&backup).unwrap();
     for mode in [Light,Dark,Auto].into_iter().cycle().take(48){
-        s.save_theme(mode).unwrap();
+        s.save_preferences(mode, None).unwrap();
         let after=Store::load().unwrap();
         assert_eq!(after.theme,mode);
         assert_eq!(after.records,records);
     }
     assert_eq!(fs::read(backup).unwrap(),stable);
     let mut external=Store::load().unwrap();
-    external.save_theme(Dark).unwrap();
-    assert!(s.save_theme(Light).is_err());
+    external.save_preferences(Dark, None).unwrap();
+    assert!(s.save_preferences(Light, None).is_err());
     assert_eq!(Store::load().unwrap().theme,Dark);
 }
 
 #[test]
-fn saving_theme_preserves_pending_records_and_extra_fields() {
+fn saving_preferences_preserves_pending_records_and_extra_fields() {
     let mut s = saved_pair();
     s.records[0].pending = "修复".into();
     s.save().unwrap();
@@ -782,8 +843,10 @@ fn saving_theme_preserves_pending_records_and_extra_fields() {
     json["records"][0]["extra"] = "keep".into();
     fs::write(store::store_path(), format!("\u{feff}{json}")).unwrap();
     let mut s = Store::load().unwrap();
-    s.save_theme(store::ThemeMode::Dark).unwrap();
+    s.save_preferences(store::ThemeMode::Dark, None).unwrap();
     json["theme"] = "dark".into();
+    s.save_preferences(s.theme, Some(WINDOW)).unwrap();
+    json["window"] = serde_json::to_value(WINDOW).unwrap();
     let reread = Store::load().unwrap();
     let saved: serde_json::Value = serde_json::from_str(reread.loaded.as_ref().unwrap()).unwrap();
     assert_eq!(saved, json);
@@ -799,11 +862,13 @@ fn saving_theme_rejects_external_task_changes() {
     let mut stale = saved_pair();
     let mut latest = Store::load().unwrap();
     update_record(&mut latest, 1, update(&["two"])).unwrap();
-    assert!(stale.save_theme(Light).is_err());
+    assert!(stale.save_preferences(Light, None).is_err());
+    assert!(stale.save_preferences(Auto, Some(WINDOW)).is_err());
+    assert_eq!(stale.window, None);
     assert_eq!(stale.theme, Auto);
     assert_eq!(Store::load().unwrap().loaded, latest.loaded);
     assert_config(&latest.records[1]);
-    latest.save_theme(Light).unwrap();
+    latest.save_preferences(Light, None).unwrap();
     assert_eq!(Store::load().unwrap().theme, Light);
 }
 

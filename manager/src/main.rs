@@ -275,13 +275,12 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, window: &impl raw_window_handle::HasWindowHandle, wake: desktop::Wake) -> Self {
+    fn new(ctx: &egui::Context, wake: desktop::Wake) -> Self {
         setup_fonts(ctx);
         let mut app = Self::empty();
         app.wake = wake;
         // Display tests exercise the real renderer without opening the installation.
         if !cfg!(test) { app.init(); }
-        app.appearance.attach(ctx, window);
         app
     }
     fn empty() -> Self {
@@ -466,7 +465,14 @@ impl App {
         let ctx = ui.ctx().clone();
         self.window_events(&ctx);
         #[cfg(test)]
-        { self.background(&ctx); if let Some(at)=self.deadline(){ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));} }
+        {
+            if matches!(self.background(&ctx), environment::Background::Close) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if let Some(at) = self.deadline() {
+                ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
         let selected = self
             .store
             .records
@@ -483,7 +489,7 @@ impl App {
         };
         caption::show(ui, |ui| {
             let progress = self.job.as_ref().map(|j| j.progress);
-            if !matches!(progress, Some(jobs::Progress::SaveTheme)) || self.dialog_open() {
+            if !matches!(progress, Some(jobs::Progress::SavePreferences)) || self.dialog_open() {
                 self.lock_panel(ui);
             }
             self.appearance.controls(ui);
@@ -1445,7 +1451,7 @@ mod ui_tests {
             });
             let fixed = render(&mut app);
             assert!(auto[48 * 900..] == fixed[48 * 900..]);
-            for progress in [Progress::SaveTheme, Progress::CheckManifest] {
+            for progress in [Progress::SavePreferences, Progress::CheckManifest] {
                 let (release, wait) = std::sync::mpsc::channel::<()>();
                 app.run_job(progress, move |_| {
                     let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
