@@ -432,6 +432,18 @@ impl App {
 }
 
 impl App {
+    fn appearance_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.modal_open() || self.saving_theme(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("外观设置");
+                self.appearance.controls(ui);
+                if self.appearance.take_changed() {
+                    self.save_theme_setting();
+                }
+            });
+        });
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let pal = palette(ui);
         ui.painter().rect_filled(
@@ -463,13 +475,6 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(16, 12))
         };
         caption::show(ui, |ui| {
-            if locked && !self.saving_theme() {
-                ui.disable();
-            }
-            self.appearance.controls(ui);
-            if self.appearance.take_changed() {
-                self.save_theme_setting();
-            }
             if let Some(job) = &self.job {
                 ui.label(job.label);
             } else if !self.env_error.is_empty() {
@@ -480,6 +485,8 @@ impl App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(pal.pane).inner_margin(20))
                 .show(ui, |ui| {
+                    // The protected view has no sidebar. Keep its session-only theme control.
+                    self.appearance_settings(ui);
                     if locked {
                         ui.disable();
                     }
@@ -513,6 +520,13 @@ impl App {
             .size_range(208.0..=288.0)
             .resizable(true)
             .show(ui, |ui| {
+                egui::Panel::bottom("appearance")
+                    .frame(egui::Frame::NONE)
+                    .exact_size(42.)
+                    .show(ui, |ui| {
+                        ui.separator();
+                        self.appearance_settings(ui);
+                    });
                 if locked {
                     ui.disable();
                 }
@@ -1360,6 +1374,33 @@ mod ui_tests {
         app.finish_form(form, true);
         assert!(app.new_form.is_some());
     }
+    #[test]
+    fn theme_control_stays_out_of_the_caption_with_or_without_the_sidebar() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        setup_fonts(&ctx);
+        for protected in [false, true] {
+            let mut app = App::empty();
+            if protected {
+                app.env_error = "写入已暂停".to_owned();
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 560.))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| app.draw(ui));
+            let button = app.appearance.button_rect.unwrap();
+            assert!(button.top() >= 48. && button.bottom() <= 560.);
+            if !protected {
+                assert!(button.right() <= 240. && button.top() > 480.);
+            }
+            assert_eq!(out.shapes.iter().filter(|s| matches!(
+                &s.shape, egui::Shape::Text(t) if t.galley.text() == "外观设置"
+            )).count(), 1);
+            out.drop_without_applying_deltas();
+        }
+    }
+
     #[test]
     fn overview_stays_visible_when_maximized_and_restored() {
         let ctx = egui::Context::default();

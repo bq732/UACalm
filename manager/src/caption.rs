@@ -130,6 +130,35 @@ fn edge(rect: Rect, p: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     })
 }
 
+/// Use the current client size, including during synchronous Windows resize
+/// messages. The job and protection indicators in the caption are plain text.
+pub(super) fn hit_test(size: egui::Vec2, pos: Pos2, maximized: bool) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT,
+    };
+    if pos.x < 0. || pos.y < 0. || pos.x >= size.x || pos.y >= size.y {
+        return None;
+    }
+    if !maximized {
+        if let Some((direction, _)) = edge(Rect::from_min_size(Pos2::ZERO, size), pos) {
+            use ResizeDirection::*;
+            return Some(match direction {
+                NorthWest => HTTOPLEFT,
+                North => HTTOP,
+                NorthEast => HTTOPRIGHT,
+                West => HTLEFT,
+                East => HTRIGHT,
+                SouthWest => HTBOTTOMLEFT,
+                South => HTBOTTOM,
+                SouthEast => HTBOTTOMRIGHT,
+            });
+        }
+    }
+    let border = if maximized { 0. } else { BORDER };
+    (pos.y < HEIGHT && pos.x < size.x - border - 3. * BUTTON).then_some(HTCAPTION)
+}
+
 const LOGO: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/uacalm.rgba"));
 
 fn title_icon(ctx: &egui::Context) -> egui::TextureHandle {
@@ -156,7 +185,8 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
     };
     let bounds = ui.max_rect();
     let border = if maximized { 0. } else { BORDER };
-    if !maximized {
+    let native = crate::desktop::native_caption();
+    if !native && !maximized {
         if let Some((direction, cursor)) = ui
             .input(|i| i.pointer.hover_pos())
             .and_then(|p| edge(bounds, p))
@@ -188,20 +218,12 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
                 pos2(right - 390., top + 8.),
                 pos2(right - 12., top + HEIGHT - 8.),
             );
-            let toolbar_rect = ui
-                .scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(tools)
-                        .layout(egui::Layout::right_to_left(Align::Center)),
-                    toolbar,
-                )
-                .response
-                .rect;
-            let drag = Rect::from_min_max(
-                pos2(full.left() + border, top + border),
-                pos2(toolbar_rect.left().max(tools.left()), top + HEIGHT),
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(tools)
+                    .layout(egui::Layout::right_to_left(Align::Center)),
+                toolbar,
             );
-            let r = ui.interact(drag, ui.scope_id().with("move"), Sense::click_and_drag());
             let p = ui.painter();
             let logo =
                 Rect::from_center_size(pos2(full.left() + 29., tools.center().y), vec2(30., 30.));
@@ -218,6 +240,15 @@ pub fn show(ui: &mut Ui, toolbar: impl FnOnce(&mut Ui)) {
                 egui::FontId::proportional(17.),
                 pal.ink,
             );
+            // The native frame handles dragging and double clicks immediately.
+            if native {
+                return;
+            }
+            let drag = Rect::from_min_max(
+                pos2(full.left() + border, top + border),
+                pos2(right, top + HEIGHT),
+            );
+            let r = ui.interact(drag, ui.scope_id().with("move"), Sense::click_and_drag());
             if r.double_clicked() {
                 ui.ctx().send_viewport_cmd(toggle.command());
             } else if r.drag_started_by(egui::PointerButton::Primary) {
@@ -291,6 +322,24 @@ mod tests {
             assert!(cmds.contains(&expected), "{x} {cmds:?}");
         }
     }
+    #[test]
+    fn native_drag_includes_old_theme_button_but_excludes_window_controls() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTTOPLEFT};
+        let size = vec2(900., 560.);
+        for max in [true, false] {
+            for x in [20., 160., 704.] {
+                assert_eq!(hit_test(size, pos2(x, 24.), max), Some(HTCAPTION));
+            }
+            for x in [780., 826., 872.] {
+                assert_eq!(hit_test(size, pos2(x, 24.), max), None);
+            }
+            assert_eq!(hit_test(size, pos2(200., HEIGHT), max), None);
+            assert_eq!(hit_test(size, pos2(-1., 22.), max), None);
+        }
+        assert_eq!(hit_test(size, pos2(1., 1.), false), Some(HTTOPLEFT));
+        assert_eq!(hit_test(size, pos2(1., 1.), true), Some(HTCAPTION));
+    }
+
     #[test]
     fn drag_and_double_click() {
         let ctx = Context::default();

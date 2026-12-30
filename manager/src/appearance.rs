@@ -31,8 +31,8 @@ impl Mode {
         }
     }
 }
-fn set_dwm(hwnd: isize, attribute: i32, value: i32) -> bool {
-    // Both attributes use 32-bit values. The window owns the handle throughout this call.
+pub(super) fn set_dwm(hwnd: isize, attribute: i32, value: i32) -> bool {
+    // The attributes used here take 32-bit values. The window owns the handle throughout this call.
     unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&value as *const i32).cast(), 4) >= 0 }
 }
 #[repr(C)]
@@ -88,6 +88,8 @@ pub struct Appearance {
     pending_tint: Option<bool>,
     pub glass: bool,
     changed: bool,
+    #[cfg(test)]
+    pub(super) button_rect: Option<egui::Rect>,
 }
 impl Appearance {
     /// Loading or restoring a manifest must not generate another save event.
@@ -197,6 +199,10 @@ impl Appearance {
                 let d = dir(i);
                 p.line_segment([center + d * 8., center + d * 10.], stroke);
             }
+        }
+        #[cfg(test)]
+        {
+            self.button_rect = Some(response.rect);
         }
         if response.clicked() {
             self.mode = self.mode.next();

@@ -1,16 +1,19 @@
 //! Present complete alpha-preserving frames on local and remote desktops.
-use super::{software::Canvas, App};
+mod layout;
+use self::layout::Layout;
+use super::{appearance::set_dwm, software::Canvas, App};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, IsIconic, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_RESTORE, WM_ERASEBKGND,
+    WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND,
+};
 #[cfg(test)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SC_MAXIMIZE, SC_RESTORE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCDESTROY,
-    WM_SIZE, WM_SYSCOMMAND,
-};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -77,6 +80,7 @@ struct Driver {
     wake: Wake,
     background: bool,
     viewport: egui::ViewportBuilder,
+    saved: Option<Layout>,
     ctx: egui::Context,
     next: Option<Instant>,
     state: Option<State>,
@@ -87,7 +91,60 @@ struct State {
     info: egui::ViewportInfo,
     app: App,
     canvas: Canvas,
-    shown: bool,
+    startup: Option<Startup>,
+}
+
+// A hidden winit window may briefly become visible while maximizing. Keep it
+// out of desktop composition until the first full-size DIB has been copied.
+struct Startup {
+    hwnd: HWND,
+    cloaked: bool,
+    transitions_disabled: bool,
+}
+
+impl Startup {
+    fn begin(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            cloaked: set_dwm(hwnd, DWMWA_CLOAK, 1),
+            transitions_disabled: set_dwm(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1),
+        }
+    }
+
+    fn reveal(self) {
+        if self.cloaked {
+            #[cfg(test)]
+            {
+                use windows_sys::Win32::Graphics::Dwm::{
+                    DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP,
+                };
+                let mut flags = 0u32;
+                let status = unsafe {
+                    DwmGetWindowAttribute(
+                        self.hwnd,
+                        DWMWA_CLOAKED as u32,
+                        (&mut flags as *mut u32).cast(),
+                        4,
+                    )
+                };
+                if status >= 0 {
+                    assert_ne!(
+                        flags & DWM_CLOAKED_APP,
+                        0,
+                        "window exposed before first blit"
+                    );
+                }
+            }
+            unsafe {
+                GdiFlush();
+                DwmFlush();
+            }
+            set_dwm(self.hwnd, DWMWA_CLOAK, 0);
+        }
+        if self.transitions_disabled {
+            set_dwm(self.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
+        }
+    }
 }
 impl Driver {
     fn new(events: &EventLoop<Event>, viewport: egui::ViewportBuilder) -> Self {
@@ -107,6 +164,7 @@ impl Driver {
             background: true,
             ctx,
             viewport: viewport.with_transparent(true).with_visible(false),
+            saved: if cfg!(test) { None } else { Layout::load() },
             next: None,
             state: None,
         }
@@ -119,17 +177,26 @@ impl ApplicationHandler<Event> for Driver {
         }
         let ctx = &self.ctx;
         let mut builder = self.viewport.clone();
-        if let Some(m) = events.primary_monitor() {
-            let size = m.size().to_logical::<f32>(m.scale_factor());
-            builder = builder.with_inner_size([
-                (size.width - 48.).clamp(900., 1200.),
-                (size.height - 100.).clamp(560., 780.),
-            ]);
+        if let Some(m) = events
+            .primary_monitor()
+            .or_else(|| events.available_monitors().next())
+        {
+            let size = m.size();
+            builder = layout::centered(
+                builder,
+                self.saved,
+                [size.width, size.height],
+                m.scale_factor() as f32,
+            );
         }
         let Ok(window) = create_window(ctx, events, &builder) else {
             events.exit();
             return;
         };
+        let startup = window_hwnd(&window).map(Startup::begin);
+        if self.saved.is_some_and(|layout| layout.maximized) {
+            window.set_maximized(true);
+        }
         let input = egui_winit::State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
@@ -147,7 +214,7 @@ impl ApplicationHandler<Event> for Driver {
             info,
             app,
             canvas: Canvas::default(),
-            shown: false,
+            startup,
         };
         state.draw(ctx, events);
         self.state = Some(state);
@@ -234,6 +301,11 @@ impl State {
         );
         let mut root = out.viewport_output.remove(&egui::ViewportId::ROOT).unwrap();
         if close && !root.commands.contains(&egui::ViewportCommand::CancelClose) {
+            if !cfg!(test) {
+                if let Some(layout) = window_hwnd(&self.window).and_then(Layout::capture) {
+                    layout.save();
+                }
+            }
             out.textures_delta.clear();
             events.exit();
             return;
@@ -266,9 +338,8 @@ impl State {
             &shapes,
         );
         self.app.appearance.before_present();
-        if !self.shown {
+        if self.startup.is_some() {
             self.window.set_visible(true);
-            self.shown = true;
         }
         if let Some(hwnd) = window_hwnd(&self.window) {
             if self.window.inner_size() == size {
@@ -283,9 +354,13 @@ impl State {
                 PREVIEW.with(|slot| {
                     let mut slot = slot.borrow_mut();
                     slot.hwnd = hwnd;
+                    slot.scale = out.pixels_per_point;
                     slot.size = (size.width, size.height);
                     self.canvas.exchange(&mut slot.pixels);
                 });
+                if let Some(startup) = self.startup.take() {
+                    startup.reveal();
+                }
             } else {
                 self.window.request_redraw();
             }
@@ -311,12 +386,18 @@ fn post_zoom(hwnd: HWND, maximize: bool) -> bool {
 #[derive(Default)]
 struct Preview {
     hwnd: HWND,
+    native: bool,
+    scale: f32,
     size: (u32, u32),
     pixels: Vec<[u8; 4]>,
 }
 #[cfg(test)]
 thread_local! {static RESIZE_SAMPLES: std::cell::RefCell<Vec<(u32,u32,u32)>>=Default::default();}
 thread_local! {static PREVIEW:std::cell::RefCell<Preview>=Default::default();}
+
+pub(super) fn native_caption() -> bool {
+    PREVIEW.with(|slot| slot.borrow().native)
+}
 
 // Let Windows paint its normal rounded border. Suppress only the redundant
 // activation repaint, forwarding the focus change to winit.
@@ -329,6 +410,26 @@ unsafe extern "system" fn custom_frame_proc(
     _: usize,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            let scale = PREVIEW.with(|slot| {
+                let frame = slot.try_borrow().ok()?;
+                (frame.hwnd == hwnd && frame.scale > 0.).then_some(frame.scale)
+            });
+            if let Some(scale) = scale {
+                let mut point = POINT {
+                    x: lparam as i16 as i32,
+                    y: (lparam >> 16) as i16 as i32,
+                };
+                let mut client = std::mem::zeroed();
+                if ScreenToClient(hwnd, &mut point) != 0 && GetClientRect(hwnd, &mut client) != 0 {
+                    let size = egui::vec2(client.right as f32, client.bottom as f32) / scale;
+                    let pos = egui::pos2(point.x as f32 / scale, point.y as f32 / scale);
+                    if let Some(hit) = super::caption::hit_test(size, pos, IsZoomed(hwnd) != 0) {
+                        return hit as LRESULT;
+                    }
+                }
+            }
+        }
         WM_NCACTIVATE if IsIconic(hwnd) == 0 => return DefSubclassProc(hwnd, msg, wparam, -1),
         // Every blit covers the whole window. Leave the last frame intact until then.
         WM_ERASEBKGND => return 1,
@@ -367,8 +468,12 @@ unsafe extern "system" fn custom_frame_proc(
 fn install_custom_frame(hwnd: HWND) {
     // Installed on the owning thread before the window is shown. No Rust
     // references are retained by the subclass, which detaches on WM_NCDESTROY.
-    unsafe {
-        SetWindowSubclass(hwnd, Some(custom_frame_proc), 1, 0);
+    if unsafe { SetWindowSubclass(hwnd, Some(custom_frame_proc), 1, 0) } != 0 {
+        PREVIEW.with(|slot| {
+            let mut frame = slot.borrow_mut();
+            frame.hwnd = hwnd;
+            frame.native = true;
+        });
     }
     // Keep WS_CAPTION, WS_THICKFRAME and the native maximize box for DWM
     // transitions and snapping. Winit's WM_NCCALCSIZE already makes the
@@ -498,10 +603,12 @@ fn custom_frame_preserves_border_painting_without_activation_flashes() {
 #[test]
 fn hidden_window_draws_from_the_top_and_keeps_round_corners() {
     use std::time::Duration;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON,
     };
     use winit::platform::{
         pump_events::EventLoopExtPumpEvents, windows::EventLoopBuilderExtWindows,
@@ -527,7 +634,10 @@ fn hidden_window_draws_from_the_top_and_keeps_round_corners() {
     let window = test.0.unwrap();
     let hwnd = window_hwnd(&window).unwrap();
     for size in [ICON_SMALL, ICON_BIG] {
-        assert_ne!(unsafe { SendMessageW(hwnd, WM_GETICON, size as usize, 0) }, 0);
+        assert_ne!(
+            unsafe { SendMessageW(hwnd, WM_GETICON, size as usize, 0) },
+            0
+        );
     }
     let ctx = egui::Context::default();
     let mut appearance = super::appearance::Appearance::default();
@@ -634,8 +744,40 @@ fn display_test() {
             .with_title("沙箱绘制检查")
             .with_decorations(false),
     );
+    // Simulate a previous maximized session without reading or changing the user's preferences.
+    driver.saved = Layout::decode([1000, 640, 1]);
     let timeout = Some(Duration::from_millis(80));
     events.pump_app_events(timeout, &mut driver);
+    let state = driver.state.as_ref().unwrap();
+    assert!(state.startup.is_none() && state.window.is_maximized());
+    let hwnd = window_hwnd(&state.window).unwrap();
+    assert_eq!(Layout::capture(hwnd), driver.saved);
+    let hit = |x: i32, y: i32| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut pt = POINT { x, y };
+        unsafe {
+            assert_ne!(ClientToScreen(hwnd, &mut pt), 0);
+            let packed = (pt.x as u16 as usize) | ((pt.y as u16 as usize) << 16);
+            SendMessageW(hwnd, WM_NCHITTEST, 0, packed as LPARAM) as u32
+        }
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTTOPLEFT};
+    assert_eq!(hit(100, 1), HTCAPTION);
+    assert!(post_zoom(hwnd, false));
+    for _ in 0..4 {
+        events.pump_app_events(timeout, &mut driver);
+    }
+    let restored = &driver.state.as_ref().unwrap().window;
+    assert_eq!(restored.inner_size(), PhysicalSize::new(1000, 640));
+    assert_eq!(Layout::capture(hwnd), Layout::decode([1000, 640, 0]));
+    let screen = restored.primary_monitor().unwrap().size();
+    let position = restored.outer_position().unwrap();
+    assert!((2 * position.x + 1000 - screen.width as i32).abs() <= 2);
+    assert!((2 * position.y + 640 - screen.height as i32).abs() <= 2);
+    assert_eq!(hit(1, 1), HTTOPLEFT);
+    assert_eq!(hit(150, 22), HTCAPTION);
+    assert_ne!(hit(980, 22), HTCAPTION);
+    println!("maximized startup, centered restore and native caption verified");
     let sizes = [(900, 560), (1140, 680), (960, 600)];
     for step in 0..sizes.len() + 2 {
         let window = &driver.state.as_ref().unwrap().window;
@@ -650,6 +792,7 @@ fn display_test() {
             events.pump_app_events(timeout, &mut driver);
         }
         let s = driver.state.as_ref().unwrap();
+        assert_eq!(hit(150, 22), HTCAPTION);
         let size = s.window.inner_size();
         assert_eq!(s.window.is_maximized(), step == sizes.len());
         if step != sizes.len() {
@@ -726,10 +869,7 @@ fn display_test() {
     for mode in [Light, Dark, Auto].into_iter().cycle().take(rounds) {
         for pressed in [true, false] {
             let state = driver.state.as_mut().unwrap();
-            let pos = egui::pos2(
-                state.window.inner_size().width as f32 / driver.ctx.pixels_per_point() - 196.,
-                24.,
-            );
+            let pos = state.app.appearance.button_rect.unwrap().center();
             let raw = state.input.egui_input_mut();
             raw.events.push(egui::Event::PointerMoved(pos));
             raw.events.push(egui::Event::PointerButton {
