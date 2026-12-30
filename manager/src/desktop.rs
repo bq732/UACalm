@@ -10,12 +10,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOP,
-    IsIconic, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_RESTORE, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCACTIVATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND,
+    GetClientRect, IsIconic, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_RESTORE, WM_ERASEBKGND,
+    WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND,
 };
 #[cfg(test)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
@@ -115,7 +112,7 @@ impl Startup {
         }
     }
 
-    fn reveal(self) {
+    fn reveal(self, window: &Window) {
         if self.cloaked {
             #[cfg(test)]
             {
@@ -144,48 +141,10 @@ impl Startup {
                 DwmFlush();
             }
             set_dwm(self.hwnd, DWMWA_CLOAK, 0);
+            window.focus_window();
         }
         if self.transitions_disabled {
             set_dwm(self.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
-        }
-        activate_window(self.hwnd);
-    }
-}
-
-// winit shows a window created hidden with SW_SHOWNOACTIVATE, so the first
-// frame appears without taking foreground, the top of the z-order or focus.
-// Bring it up once the first full-size frame has been revealed.
-fn activate_window(hwnd: HWND) {
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetWindowPos(
-            hwnd,
-            HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        if SetForegroundWindow(hwnd) != 0 {
-            return;
-        }
-        // Forward lock: share the foreground thread's input queue, raise the
-        // window, then detach again.
-        let foreground = GetForegroundWindow();
-        let foreground_thread = if foreground != 0 {
-            GetWindowThreadProcessId(foreground, std::ptr::null_mut())
-        } else {
-            0
-        };
-        let current = GetCurrentThreadId();
-        if foreground_thread != 0 && foreground_thread != current {
-            AttachThreadInput(current, foreground_thread, 1);
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            AttachThreadInput(current, foreground_thread, 0);
         }
     }
 }
@@ -432,7 +391,7 @@ impl State {
                 });
                 if let Some(startup) = self.startup.take() {
                     self.observe_window();
-                    startup.reveal();
+                    startup.reveal(&self.window);
                 }
             } else {
                 self.window.request_redraw();
