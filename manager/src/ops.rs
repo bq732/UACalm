@@ -712,7 +712,7 @@ fn target_icon_info(target_abs: &Path) -> Result<(String, i32), String> {
             lnk_s, raw
         ));
     }
-    let exe = std::fs::canonicalize(&expanded)
+    let (exe, _) = util::resolve_program_path(&PathBuf::from(&expanded))
         .map_err(|e| format!("快捷方式目标 '{}' 不可访问: {}", expanded, e))?;
     Ok((util::display_path(&exe), 0))
 }

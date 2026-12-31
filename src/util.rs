@@ -1118,6 +1118,99 @@ pub fn template_matches(raw: &str, expanded: &str) -> bool {
     true
 }
 
+/// Resolve a Windows app execution alias (e.g. the per-user
+/// `...\Microsoft\WindowsApps\pwsh.exe` reparse point) to the real packaged executable
+/// under `Program Files\WindowsApps`. The alias sits in a user-writable folder, so only
+/// the resolved target is validated and launched.
+fn app_exec_alias_target(path: &Path) -> Option<PathBuf> {
+    let w = to_wide(&display_path(path));
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || returned < 12 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    // After the 8-byte reparse header: version (u32) + NUL-separated UTF-16 strings.
+    // The third string is the full packaged executable path.
+    let data = &buf[8..returned as usize];
+    if data.len() < 4 {
+        return None;
+    }
+    let mut strings: Vec<String> = Vec::new();
+    let mut cur: Vec<u16> = Vec::new();
+    let mut i = 4;
+    while i + 1 < data.len() {
+        let unit = u16::from_le_bytes([data[i], data[i + 1]]);
+        i += 2;
+        if unit == 0 {
+            if cur.is_empty() {
+                break;
+            }
+            strings.push(String::from_utf16_lossy(&cur));
+            cur.clear();
+        } else {
+            cur.push(unit);
+        }
+    }
+    let exe = PathBuf::from(strings.get(2)?);
+    exe.is_file().then_some(exe)
+}
+
+/// Resolve a program path for validation/launch. Returns the canonical executable and
+/// whether an app execution alias was resolved to its packaged target.
+pub fn resolve_program_path(path: &Path) -> Result<(PathBuf, bool), String> {
+    match std::fs::canonicalize(path) {
+        Ok(canon) => Ok((canon, false)),
+        Err(original) => match app_exec_alias_target(path) {
+            Some(real) => {
+                let canon = std::fs::canonicalize(&real).map_err(|e| {
+                    format!(
+                        "app execution alias target '{}' not accessible: {}",
+                        display_path(&real),
+                        e
+                    )
+                })?;
+                Ok((canon, true))
+            }
+            None => Err(format!(
+                "'{}' not accessible: {}",
+                display_path(path),
+                original
+            )),
+        },
+    }
+}
+
 /// Trigger-side preparation: resolve `target` (`.exe` or `.lnk` under record folder), expand
 /// environment variables inside the shortcut with the CURRENT user's environment (PR),
 /// and run the ACL trust checks. Returns what SessionTrigger hands to the task:
@@ -1189,7 +1282,7 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
             lnk_s, tgt
         ));
     }
-    let exe_c = std::fs::canonicalize(&tp)
+    let (exe_c, alias) = resolve_program_path(&tp)
         .map_err(|e| format!("shortcut target '{}' not accessible: {}", tgt, e))?;
     let exe_s = display_path(&exe_c);
     if !is_local_absolute(&exe_s) {
@@ -1204,6 +1297,10 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
             lnk_s, e
         )
     })?;
+    // The payload carries the expanded shortcut target (the alias path for app execution
+    // aliases) so the launcher can bind it to the shortcut template before resolving it
+    // to the validated packaged executable.
+    let program = if alias { tgt.clone() } else { exe_s.clone() };
 
     // Working directory (explicit only): default (None) means "program directory".
     let wd_raw = sc.workdir.trim().to_string();
@@ -1263,7 +1360,7 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
         workdir.as_deref().unwrap_or("(program directory)")
     ));
     Ok(LaunchSpec {
-        exe: exe_s,
+        exe: program,
         cmdline,
         workdir,
     })
@@ -1372,7 +1469,7 @@ pub fn build_launch_from_request(
     if ext_e != "exe" {
         return Err(format!("program path '{}' is not an .exe program", exe_abs));
     }
-    let ec = std::fs::canonicalize(&ep)
+    let (ec, _) = resolve_program_path(&ep)
         .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
     let ec_s = display_path(&ec);
     if !is_local_absolute(&ec_s) {
@@ -1387,10 +1484,10 @@ pub fn build_launch_from_request(
 
     // Bind the expanded program path to the admin-authored shortcut.
     if raw_t.contains('%') {
-        if !template_matches(&raw_t, &ec_s) {
+        if !template_matches(&raw_t, exe_abs) {
             return Err(format!(
                 "expanded program path '{}' does not match shortcut target template '{}'",
-                ec_s, raw_t
+                exe_abs, raw_t
             ));
         }
     } else {
@@ -1411,7 +1508,7 @@ pub fn build_launch_from_request(
                 lnk_s, raw_t
             ));
         }
-        let rc = std::fs::canonicalize(&rt)
+        let (rc, _) = resolve_program_path(&rt)
             .map_err(|e| format!("shortcut target '{}' not accessible: {}", raw_t, e))?;
         let rc_s = display_path(&rc);
         if !eq_path_str(&rc_s, &ec_s) {

@@ -229,6 +229,16 @@ extern "system" {
         cchFilePath: DWORD,
         dwFlags: DWORD,
     ) -> DWORD;
+    pub fn DeviceIoControl(
+        hDevice: HANDLE,
+        dwIoControlCode: DWORD,
+        lpInBuffer: *mut c_void,
+        nInBufferSize: DWORD,
+        lpOutBuffer: *mut c_void,
+        nOutBufferSize: DWORD,
+        lpBytesReturned: *mut DWORD,
+        lpOverlapped: *mut c_void,
+    ) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -351,6 +361,9 @@ pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_ALL: DWORD = 0x0000_0007;
 pub const OPEN_EXISTING: DWORD = 0x0000_0003;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
+pub const FSCTL_GET_REPARSE_POINT: DWORD = 0x0009_00A8;
+pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001b;
 
 // --- security info --------------------------------------------------------
 pub const SE_FILE_OBJECT: u32 = 1;
