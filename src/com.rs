@@ -463,6 +463,172 @@ struct PersistFileRaw {
     vtbl: *const IPersistFileVtbl,
 }
 
+fn le_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn ansi_bytes_to_string(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let n = crate::win::MultiByteToWideChar(
+            0,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut w = vec![0u16; n as usize];
+        let m = crate::win::MultiByteToWideChar(
+            0,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            w.as_mut_ptr(),
+            n,
+        );
+        if m <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        w.truncate(m as usize);
+        String::from_utf16_lossy(&w)
+    }
+}
+
+fn ansi_z(b: &[u8], off: usize) -> String {
+    let Some(s) = b.get(off..) else {
+        return String::new();
+    };
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    ansi_bytes_to_string(&s[..end])
+}
+
+fn utf16_z(b: &[u8], off: usize) -> String {
+    let mut units = Vec::new();
+    let mut i = off;
+    while i + 1 < b.len() {
+        let u = u16::from_le_bytes([b[i], b[i + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// Read the literal target path stored in a `.lnk` file. `IShellLink::GetPath` may resolve
+/// the stored IDList against the current account's known folders (for example AppData
+/// becomes the SYSTEM profile when SessionLauncher runs as SYSTEM), while LinkInfo /
+/// EnvironmentVariableDataBlock keep exactly what the administrator authored: the raw
+/// `%VAR%` template when present, otherwise the stored absolute path.
+pub fn parse_lnk_target(b: &[u8]) -> Option<String> {
+    const LINK_CLSID: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x46,
+    ];
+    if b.len() < 0x4c || le_u32(b, 0)? != 0x4c || b.get(4..20)? != LINK_CLSID.as_slice() {
+        return None;
+    }
+    let flags = le_u32(b, 20)?;
+    let mut off = 0x4c;
+    if flags & 0x1 != 0 {
+        // HasLinkTargetIDList: u16 total size (including the terminal NUL).
+        let n = le_u16(b, off)? as usize;
+        off = off.checked_add(2)?.checked_add(n)?;
+        if off > b.len() {
+            return None;
+        }
+    }
+    let mut local: Option<String> = None;
+    if flags & 0x2 != 0 {
+        let li_size = le_u32(b, off)? as usize;
+        let li_hdr = le_u32(b, off + 4)? as usize;
+        let li_flags = le_u32(b, off + 8)?;
+        if li_size < 0x1c || off.checked_add(li_size)? > b.len() {
+            return None;
+        }
+        let li = &b[off..off + li_size];
+        if li_flags & 0x1 != 0 {
+            // VolumeIDAndLocalBasePath.
+            let base_at = |o: u32| o != 0 && (o as usize) < li.len();
+            let (base, suffix) = if li_hdr >= 0x24 && base_at(le_u32(li, 28)?) {
+                let bu = le_u32(li, 28)? as usize;
+                let su = le_u32(li, 32)? as usize;
+                (
+                    utf16_z(li, bu),
+                    if base_at(su as u32) {
+                        utf16_z(li, su)
+                    } else {
+                        String::new()
+                    },
+                )
+            } else {
+                let ba = le_u32(li, 16)?;
+                let sa = le_u32(li, 24)?;
+                (
+                    if base_at(ba) {
+                        ansi_z(li, ba as usize)
+                    } else {
+                        String::new()
+                    },
+                    if base_at(sa) {
+                        ansi_z(li, sa as usize)
+                    } else {
+                        String::new()
+                    },
+                )
+            };
+            if !base.is_empty() {
+                local = Some(format!("{}{}", base, suffix));
+            }
+        }
+        off += li_size;
+    }
+    // StringData: Name, RelativePath, WorkingDir, Arguments, IconLocation.
+    let unicode = flags & 0x80 != 0;
+    for bit in [0x4u32, 0x8, 0x10, 0x20, 0x40] {
+        if flags & bit != 0 {
+            let cnt = le_u16(b, off)? as usize;
+            off = off.checked_add(2 + if unicode { cnt * 2 } else { cnt })?;
+            if off > b.len() {
+                return None;
+            }
+        }
+    }
+    // ExtraData: EnvironmentVariableDataBlock keeps the raw `%VAR%` target.
+    let mut env: Option<String> = None;
+    while off + 4 <= b.len() {
+        let sz = le_u32(b, off)? as usize;
+        if sz < 4 || off.checked_add(sz)? > b.len() {
+            break;
+        }
+        if sz >= 8 && le_u32(b, off + 4)? == 0xA000_0001 && sz >= 8 + 260 + 520 {
+            let blk = &b[off..off + sz];
+            let uni = utf16_z(blk, 8 + 260);
+            let ansi = ansi_z(blk, 8);
+            let t = if uni.is_empty() { ansi } else { uni };
+            if !t.is_empty() {
+                env = Some(t);
+                break;
+            }
+        }
+        off += sz;
+    }
+    env.or(local)
+}
+
 pub struct ShortcutInfo {
     pub target: String,
     pub args: String,
@@ -539,6 +705,17 @@ pub fn resolve_shortcut(lnk_path: &str) -> Result<ShortcutInfo, String> {
                 );
                 if hr >= 0 {
                     target = crate::util::from_wide_slice(&buf);
+                }
+            }
+            // Prefer the literal target stored in the .lnk file: GetPath depends on the
+            // current account for per-user IDList entries (e.g. AppData), so SYSTEM would
+            // otherwise resolve another user's alias/path to its own profile.
+            if let Ok(bytes) = std::fs::read(lnk_path) {
+                if let Some(raw) = parse_lnk_target(&bytes) {
+                    let raw = raw.trim().to_string();
+                    if !raw.is_empty() {
+                        target = raw;
+                    }
                 }
             }
             buf.fill(0);
@@ -690,6 +867,51 @@ pub fn create_shortcut(spec: &ShortcutSpec<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod shell_link_tests {
     use super::*;
+
+    #[test]
+    fn lnk_raw_target_comes_from_linkinfo_and_env_block() {
+        let clsid: [u8; 16] = [
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ];
+        let mut b = vec![0u8; 0x4c];
+        b[0..4].copy_from_slice(&0x4cu32.to_le_bytes());
+        b[4..20].copy_from_slice(&clsid);
+        b[20..24].copy_from_slice(&(0x2u32 | 0x20 | 0x80).to_le_bytes());
+        let base = b"C:\\Tools\\app.exe";
+        let li_size = (0x1c + base.len() + 1 + 1) as u32;
+        let mut li = vec![0u8; li_size as usize];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&0x1cu32.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes());
+        li[12..16].copy_from_slice(&0x1cu32.to_le_bytes());
+        li[16..20].copy_from_slice(&0x1cu32.to_le_bytes());
+        li[20..24].copy_from_slice(&0u32.to_le_bytes());
+        li[24..28].copy_from_slice(&((0x1c + base.len() + 1) as u32).to_le_bytes());
+        li[0x1c..0x1c + base.len()].copy_from_slice(base);
+        b.extend_from_slice(&li);
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&[b'a', 0, b'b', 0]);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&b).as_deref(), Some(r"C:\Tools\app.exe"));
+
+        let mut e = vec![0u8; 0x4c];
+        e[0..4].copy_from_slice(&0x4cu32.to_le_bytes());
+        e[4..20].copy_from_slice(&clsid);
+        e[20..24].copy_from_slice(&0x200u32.to_le_bytes());
+        let raw = r"%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe";
+        let mut blk = vec![0u8; 8 + 260 + 520];
+        let blk_len = blk.len() as u32;
+        blk[0..4].copy_from_slice(&blk_len.to_le_bytes());
+        blk[4..8].copy_from_slice(&0xA000_0001u32.to_le_bytes());
+        blk[8..8 + raw.len()].copy_from_slice(raw.as_bytes());
+        for (i, u) in raw.encode_utf16().enumerate() {
+            blk[268 + i * 2..268 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e.extend_from_slice(&blk);
+        e.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&e).as_deref(), Some(raw));
+    }
 
     #[test]
     fn create_and_resolve_shortcut() {

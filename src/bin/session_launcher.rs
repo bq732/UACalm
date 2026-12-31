@@ -24,17 +24,17 @@
 //!   * the payload must carry the record's per-record launch key (only readable by that
 //!     record's allowed users), checked against records.json;
 //!   * only `/admin /task [/debug]` plus exactly ONE positional payload argument;
-//!   * the payload is "<record name>|<launch key>|<relative target>|<expanded program path>|<expanded working dir>";
-//!     the relative target must resolve to an existing `.exe` or `.lnk` that canonically
-//!     stays inside the named record folder;
-//!   * `.lnk` shortcuts are resolved by SessionLauncher itself (IShellLinkW, no cmd/ShellExecute):
-//!     the resolved `.exe`, its direct parent directory, the shortcut itself and its working
-//!     directory must be writable ONLY by SYSTEM / Administrators / TrustedInstaller
-//!     (owner trusted, no write-like ACE for Anyone/Users/Authenticated Users/specific users);
-//!   * environment variables are expanded by SessionTrigger (as the standard user) and passed
-//!     along in $(Arg0); SessionLauncher never expands anything — any '%' in the received
-//!     paths is rejected, and the paths must match the admin-authored shortcut (exact or
-//!     %VAR% template match);
+//!   * the payload is "<record name>|<launch key>|<relative target>"; the relative target
+//!     must resolve to an existing `.exe` or `.lnk` that canonically stays inside the named
+//!     record folder;
+//!   * `.lnk` shortcuts are resolved by SessionLauncher itself (raw stored target from the
+//!     file + IShellLinkW for arguments/workdir, no cmd/ShellExecute): `%VAR%` templates are
+//!     expanded with the interactive requesting user's token, WindowsApps/MSIX targets and app
+//!     execution aliases are rejected (MSIX packages cannot run elevated without package
+//!     identity), and the resolved `.exe`, its direct parent directory, the shortcut itself and
+//!     its working directory must be writable ONLY by SYSTEM / Administrators / TrustedInstaller;
+//!   * SessionTrigger never sends resolved paths or working directories, so a forged payload
+//!     cannot introduce a program outside the admin-authored record targets;
 //!   * no SYSTEM / /creds launches; `/user` is not accepted.
 //!
 //! Password mode: SYSTEM task -> (relaunch self into active session) -> trigger helper task ->
@@ -55,14 +55,14 @@ use uacalm_runtime::win::*;
 
 const HELPER_NAME: &str = "LauncherHelper.exe";
 
-fn parse_payload(request: &str) -> Option<(RecordEntry, std::path::PathBuf, String, LaunchSpec)> {
+fn parse_payload(request: &str) -> Option<(RecordEntry, std::path::PathBuf, String)> {
     // '|' cannot appear in record names or Windows paths.
     let parts: Vec<&str> = request.split('|').collect();
-    if parts.len() != 5 {
+    if parts.len() != 3 {
         log("ERROR: malformed request payload. Use SessionTrigger.exe.");
         return None;
     }
-    let (name, key, rel_in, exe, workdir) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+    let (name, key, rel_in) = (parts[0], parts[1], parts[2]);
     let (install, rec) = match find_record_by_name(name) {
         Ok(v) => v,
         Err(e) => {
@@ -92,14 +92,7 @@ fn parse_payload(request: &str) -> Option<(RecordEntry, std::path::PathBuf, Stri
             return None;
         }
     };
-    let spec = match build_launch_from_request(&target_path, exe, workdir) {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("ERROR: {}", e));
-            return None;
-        }
-    };
-    Some((rec, target_path, rel, spec))
+    Some((rec, target_path, rel))
 }
 
 /// Accept only the global task's command line, with optional debug logging.
@@ -165,7 +158,7 @@ fn main() {
         return;
     };
     init_logger(debug);
-    let Some((rec, target_path, rel, spec)) = parse_payload(request) else {
+    let Some((rec, target_path, rel)) = parse_payload(request) else {
         return;
     };
 
@@ -177,7 +170,7 @@ fn main() {
         return;
     }
     if rec.is_standard() {
-        run_standard(&rec, &spec, &rel, &target_path);
+        run_standard(&rec, &rel, &target_path);
         return;
     }
     let cur_sess = current_session_id();
@@ -235,6 +228,24 @@ fn main() {
         return;
     }
 
+    let user_token = match session_user_token(active) {
+        Ok(t) => t,
+        Err(e) => {
+            log(&format!("ERROR: {}", e));
+            return;
+        }
+    };
+    let spec = match resolve_launch_target(&target_path, user_token) {
+        Ok(s) => {
+            unsafe { CloseHandle(user_token) };
+            s
+        }
+        Err(e) => {
+            unsafe { CloseHandle(user_token) };
+            log(&format!("ERROR: {}", e));
+            return;
+        }
+    };
     match launch_elevated(&spec, &rec.admin_account, &rec.helper_task, active) {
         Ok(pid) => log(&format!(
             "Launched ELEVATED as the token-host account. PID={}",
@@ -243,6 +254,21 @@ fn main() {
         Err(e) => log(&format!("ERROR: {}", e)),
     }
     log("Done.");
+}
+
+/// Token of the logged-on user in `session`, used only to expand `%VAR%` in the
+/// admin-authored shortcut as that user (not to launch the target).
+fn session_user_token(session: u32) -> Result<HANDLE, String> {
+    enable_privilege("SeTcbPrivilege")?;
+    let mut tok: HANDLE = std::ptr::null_mut();
+    if unsafe { WTSQueryUserToken(session, &mut tok) } == 0 || tok.is_null() {
+        return Err(format!(
+            "WTSQueryUserToken({}) failed: {}",
+            session,
+            last_error_string()
+        ));
+    }
+    Ok(tok)
 }
 
 // ---------------------------------------------------------------------------
@@ -949,8 +975,8 @@ impl Drop for StandardSession {
 
 /// Consume the session token `tok` (it is always closed or returned):
 ///   * administrator with a full/default elevated token: return that token;
-///   * administrator with a UAC-split (Limited) token: return its linked elevated token
-///     (requires SeTcbPrivilege, already enabled by the SYSTEM launcher);
+///   * non-elevated token with a linked elevated token (UAC split administrator): return the
+///     linked token (requires SeTcbPrivilege, already enabled by the SYSTEM launcher);
 ///   * anyone else (or on any query failure): close it and return None -> S4U path.
 fn take_existing_admin_token(tok: HANDLE) -> Option<HANDLE> {
     unsafe {
@@ -967,41 +993,40 @@ fn take_existing_admin_token(tok: HANDLE) -> Option<HANDLE> {
             CloseHandle(tok);
             return None;
         }
-        if kind == TOKEN_ELEVATION_TYPE_LIMITED {
-            let user_sid = token_user_sid_string(tok);
-            let mut linked = TOKEN_LINKED_TOKEN {
-                LinkedToken: std::ptr::null_mut(),
-            };
-            let got = GetTokenInformation(
-                tok,
-                TOKEN_LINKED_TOKEN_CLASS,
-                &mut linked as *mut TOKEN_LINKED_TOKEN as *mut c_void,
-                size_of::<TOKEN_LINKED_TOKEN>() as u32,
-                &mut len,
-            ) != 0
-                && !linked.LinkedToken.is_null();
-            let result = if got
-                && user_sid.is_some()
-                && user_sid == token_user_sid_string(linked.LinkedToken)
-                && token_is_elevated(linked.LinkedToken)
-            {
-                Some(linked.LinkedToken)
-            } else {
-                if got {
-                    CloseHandle(linked.LinkedToken);
-                }
-                None
-            };
-            CloseHandle(tok);
-            return result;
-        }
         if (kind == TOKEN_ELEVATION_TYPE_FULL || kind == TOKEN_ELEVATION_TYPE_DEFAULT)
             && token_is_elevated(tok)
         {
             return Some(tok);
         }
+        // UAC-split administrator: return the linked elevated token (same user, elevated).
+        // Try this for any non-elevated token because the session token's reported elevation
+        // type can be Default even when a linked elevated token exists.
+        let user_sid = token_user_sid_string(tok);
+        let mut linked = TOKEN_LINKED_TOKEN {
+            LinkedToken: std::ptr::null_mut(),
+        };
+        let got = GetTokenInformation(
+            tok,
+            TOKEN_LINKED_TOKEN_CLASS,
+            &mut linked as *mut TOKEN_LINKED_TOKEN as *mut c_void,
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut len,
+        ) != 0
+            && !linked.LinkedToken.is_null();
+        let result = if got
+            && user_sid.is_some()
+            && user_sid == token_user_sid_string(linked.LinkedToken)
+            && token_is_elevated(linked.LinkedToken)
+        {
+            Some(linked.LinkedToken)
+        } else {
+            if got {
+                CloseHandle(linked.LinkedToken);
+            }
+            None
+        };
         CloseHandle(tok);
-        None
+        result
     }
 }
 
@@ -1248,49 +1273,41 @@ fn s4u_admin_token(acc: &AccountName, logon_sid: &[u8]) -> Result<HANDLE, String
     };
 
     let mut admins = [0u8; 68];
+    let mut users = [0u8; 68];
+    let mut authenticated = [0u8; 68];
     let mut interactive = [0u8; 68];
-    unsafe {
-        let mut n = admins.len() as DWORD;
-        if CreateWellKnownSid(
-            WIN_BUILTIN_ADMINISTRATORS_RID,
-            std::ptr::null_mut(),
-            admins.as_mut_ptr() as PSID,
-            &mut n,
-        ) == 0
+    let mut everyone = [0u8; 68];
+    for (kind, buf, what) in [
+        (WIN_BUILTIN_ADMINISTRATORS_RID, &mut admins, "Administrators"),
+        (WIN_BUILTIN_USERS_RID, &mut users, "Users"),
+        (WIN_AUTHENTICATED_USER_RID, &mut authenticated, "Authenticated Users"),
+        (WIN_INTERACTIVE_RID, &mut interactive, "Interactive"),
+        (WIN_WORLD_RID, &mut everyone, "Everyone"),
+    ] {
+        let mut n = buf.len() as DWORD;
+        if unsafe { CreateWellKnownSid(kind, std::ptr::null_mut(), buf.as_mut_ptr() as PSID, &mut n) }
+            == 0
         {
             return Err(format!(
-                "CreateWellKnownSid(Administrators) failed: {}",
-                last_error_string()
-            ));
-        }
-        let mut n = interactive.len() as DWORD;
-        if CreateWellKnownSid(
-            WIN_INTERACTIVE_RID,
-            std::ptr::null_mut(),
-            interactive.as_mut_ptr() as PSID,
-            &mut n,
-        ) == 0
-        {
-            return Err(format!(
-                "CreateWellKnownSid(Interactive) failed: {}",
+                "CreateWellKnownSid({}) failed: {}",
+                what,
                 last_error_string()
             ));
         }
     }
     let enabled = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
-    let groups_first = [
+    // A normal interactive token of this account carries these well-known groups. The S4U
+    // token must carry them too, otherwise ACLs that grant read/execute only to
+    // BUILTIN\Users (for example packaged apps under Program Files\WindowsApps) deny access.
+    let groups = [
         (admins.as_ptr() as PSID, enabled),
-        (logon_sid.as_ptr() as PSID, enabled | SE_GROUP_LOGON_ID),
-    ];
-    // Batch and network logons lack INTERACTIVE; add it so the token matches a normal sign-in
-    // for ACLs that grant INTERACTIVE.
-    let groups_fallback = [
-        (admins.as_ptr() as PSID, enabled),
-        (logon_sid.as_ptr() as PSID, enabled | SE_GROUP_LOGON_ID),
+        (users.as_ptr() as PSID, enabled),
+        (authenticated.as_ptr() as PSID, enabled),
         (interactive.as_ptr() as PSID, enabled),
+        (everyone.as_ptr() as PSID, enabled),
+        (logon_sid.as_ptr() as PSID, enabled | SE_GROUP_LOGON_ID),
     ];
-    let buf_first = token_groups_buf(&groups_first);
-    let buf_fallback = token_groups_buf(&groups_fallback);
+    let buf_groups = token_groups_buf(&groups);
 
     let mut source = TOKEN_SOURCE {
         SourceName: [0; 8],
@@ -1303,10 +1320,10 @@ fn s4u_admin_token(acc: &AccountName, logon_sid: &[u8]) -> Result<HANDLE, String
     let origin = lsa_string(b"UACalm");
 
     let mut last = String::new();
-    for (logon_type, groups) in [
-        (SECURITY_LOGON_TYPE_INTERACTIVE, &buf_first),
-        (SECURITY_LOGON_TYPE_BATCH, &buf_fallback),
-        (SECURITY_LOGON_TYPE_NETWORK, &buf_fallback),
+    for logon_type in [
+        SECURITY_LOGON_TYPE_INTERACTIVE,
+        SECURITY_LOGON_TYPE_BATCH,
+        SECURITY_LOGON_TYPE_NETWORK,
     ] {
         let mut profile: *mut c_void = std::ptr::null_mut();
         let mut profile_len = 0u32;
@@ -1322,7 +1339,7 @@ fn s4u_admin_token(acc: &AccountName, logon_sid: &[u8]) -> Result<HANDLE, String
                 package,
                 buf.as_ptr() as *mut c_void,
                 len as u32,
-                groups.as_ptr() as *mut c_void,
+                buf_groups.as_ptr() as *mut c_void,
                 &source,
                 &mut profile,
                 &mut profile_len,
@@ -1509,7 +1526,7 @@ fn launch_standard(spec: &LaunchSpec, session: &mut StandardSession) -> Result<u
     Ok(pid)
 }
 
-fn run_standard(rec: &RecordEntry, spec: &LaunchSpec, rel: &str, target_path: &std::path::Path) {
+fn run_standard(rec: &RecordEntry, rel: &str, target_path: &std::path::Path) {
     log(&format!(
         "SessionLauncher starting: pid={} session={} mode=standard elevated={}",
         std::process::id(),
@@ -1528,7 +1545,25 @@ fn run_standard(rec: &RecordEntry, spec: &LaunchSpec, rel: &str, target_path: &s
                 s.account.full(),
                 s.session
             ));
-            match launch_standard(spec, &mut s) {
+            let user_token = match session_user_token(s.session) {
+                Ok(t) => t,
+                Err(e) => {
+                    log(&format!("ERROR: {}", e));
+                    return;
+                }
+            };
+            let spec = match resolve_launch_target(target_path, user_token) {
+                Ok(spec) => {
+                    unsafe { CloseHandle(user_token) };
+                    spec
+                }
+                Err(e) => {
+                    unsafe { CloseHandle(user_token) };
+                    log(&format!("ERROR: {}", e));
+                    return;
+                }
+            };
+            match launch_standard(&spec, &mut s) {
                 Ok(pid) => log(&format!("Launched ELEVATED. PID={}", pid)),
                 Err(e) => log(&format!("ERROR: {}", e)),
             }
@@ -1570,7 +1605,7 @@ fn print_usage(system: bool) {
         "    account, allowed users/SIDs, task names, launch key). Nothing is taken from\n",
     );
     out.push_str("    command-line options.\n");
-    out.push_str("  * $(Arg0) payload: \"<record name>|<launch key>|<relative target>|<expanded exe>|<expanded workdir or empty>\".\n");
+    out.push_str("  * $(Arg0) payload: \"<record name>|<launch key>|<relative target>\".\n");
     out.push_str("    SessionTrigger.exe \"<record name>\\<relative target>\" passes it via IRegisteredTask::Run;\n");
     out.push_str(
         "    Task Scheduler substitutes it for $(Arg0), so it arrives directly on this line.\n",
@@ -1582,25 +1617,21 @@ fn print_usage(system: bool) {
         "    file is readable only by its allowed users, so other users cannot trigger it.\n",
     );
     out.push_str(
-        "  * The first path field must be RELATIVE to records\\<record name>; only existing\n",
+        "  * The target field must be RELATIVE to records\\<record name>; only existing\n",
     );
     out.push_str("    .exe / .lnk files resolving inside that folder are accepted.\n");
     out.push_str("    Without a shortcut working directory, the validated EXE's folder is used.\n");
     out.push_str(
-        "  * Shortcuts (.lnk) are resolved by this program itself (IShellLinkW). The resolved\n",
+        "  * Shortcuts (.lnk) are resolved by this program itself using the interactive user's\n",
     );
     out.push_str(
-        "    .exe, its direct parent directory, the shortcut and its working directory must be\n",
+        "    token for %VAR% expansion; WindowsApps/MSIX targets and app execution aliases are\n",
     );
     out.push_str(
-        "    writable ONLY by SYSTEM / Administrators / TrustedInstaller — otherwise refused.\n",
+        "    rejected. The resolved .exe, its direct parent directory, the shortcut and its\n",
     );
-    out.push_str(
-        "  * Environment variables are expanded by SessionTrigger.exe (as the triggering user); this\n",
-    );
-    out.push_str(
-        "    program never expands them and rejects any '%' left in the received paths.\n\n",
-    );
+    out.push_str("    working directory must be writable ONLY by SYSTEM / Administrators /\n");
+    out.push_str("    TrustedInstaller — otherwise refused.\n\n");
     out.push_str("  * /admin /task: password mode duplicates LauncherHelper.exe's elevated token and\n");
     out.push_str("    patches the desktop ACL; automatic-elevation mode looks up the active session\n");
     out.push_str("    of an allowed user: an administrator's existing elevated token (full or UAC\n");

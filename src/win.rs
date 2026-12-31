@@ -214,6 +214,14 @@ extern "system" {
         lpDst: LPWSTR,
         nSize: DWORD,
     ) -> DWORD;
+    pub fn MultiByteToWideChar(
+        CodePage: u32,
+        dwFlags: DWORD,
+        lpMultiByteStr: *const u8,
+        cbMultiByte: i32,
+        lpWideCharStr: LPWSTR,
+        cchWideChar: i32,
+    ) -> i32;
     pub fn CreateFileW(
         lpFileName: LPCWSTR,
         dwDesiredAccess: DWORD,
@@ -351,6 +359,12 @@ extern "system" {
     ) -> BOOL;
     pub fn DestroyEnvironmentBlock(lpEnvironment: *mut c_void) -> BOOL;
     pub fn LoadUserProfileW(hToken: HANDLE, lpProfileInfo: *mut PROFILEINFOW) -> BOOL;
+    pub fn ExpandEnvironmentStringsForUserW(
+        hToken: HANDLE,
+        lpSrc: LPCWSTR,
+        lpDst: LPWSTR,
+        dwSize: DWORD,
+    ) -> BOOL;
 }
 
 // --- generic rights / file access ----------------------------------------
@@ -362,8 +376,6 @@ pub const FILE_SHARE_ALL: DWORD = 0x0000_0007;
 pub const OPEN_EXISTING: DWORD = 0x0000_0003;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
 pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
-pub const FSCTL_GET_REPARSE_POINT: DWORD = 0x0009_00A8;
-pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001b;
 
 // --- security info --------------------------------------------------------
 pub const SE_FILE_OBJECT: u32 = 1;
@@ -434,7 +446,10 @@ pub const SECURITY_LOGON_TYPE_INTERACTIVE: i32 = 2;
 pub const SECURITY_LOGON_TYPE_NETWORK: i32 = 3;
 pub const SECURITY_LOGON_TYPE_BATCH: i32 = 4;
 pub const WIN_BUILTIN_ADMINISTRATORS_RID: u32 = 26; // WinBuiltinAdministratorsSid
-pub const WIN_INTERACTIVE_RID: u32 = 4; // WinInteractiveSid
+pub const WIN_BUILTIN_USERS_RID: u32 = 27; // WinBuiltinUsersSid
+pub const WIN_AUTHENTICATED_USER_RID: u32 = 17; // WinAuthenticatedUserSid
+pub const WIN_INTERACTIVE_RID: u32 = 11; // WinInteractiveSid
+pub const WIN_WORLD_RID: u32 = 1; // WinWorldSid (Everyone)
 pub const ERROR_NOT_ALL_ASSIGNED: DWORD = 1300;
 
 #[repr(C)]

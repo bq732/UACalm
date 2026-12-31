@@ -15,14 +15,14 @@
 //! What it does (no elevation, no password, writes NO files anywhere):
 //!   1. verifies the shared runtime layout and reads the record's key file
 //!      `runtime\keys\<记录名>.key` (admin-only writable; readable only by its allowed users);
-//!   2. validates the target as a plain *relative* path whose resolved `.exe` / `.lnk` stays
-//!      inside `records\<记录名>\` (deep ACL checks);
+//!   2. checks the target is a plain *relative* `.exe` / `.lnk` path inside the admin-only
+//!      `records\<记录名>\` whitelist folder;
 //!   3. calls the Task Scheduler COM API directly:
 //!        Schedule.Service -> GetFolder("\") -> GetTask(key file's task) -> Run(<payload>)
-//!      The payload `<记录名>|<key>|<relative target>|<expanded exe>|<expanded workdir>` is
-//!      substituted into the task action arguments (`"$(Arg0)"`). The key authenticates the
-//!      request to SessionLauncher, which re-validates everything against the private
-//!      `records.json`.
+//!      The payload `<记录名>|<key>|<relative target>` is substituted into the task action
+//!      arguments (`"$(Arg0)"`). The key authenticates the request to SessionLauncher, which
+//!      resolves the shortcut and its `%VAR%` paths itself with the interactive user's token
+//!      and re-validates everything against `records.json`.
 //!
 //! `/?` shows the usage; a bare record name lists that record's available targets.
 
@@ -147,47 +147,34 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(3, &format!("目标无效: {}\n\n{}", e, usage_text())),
     };
-    // Deep check: for .lnk resolve it and verify the program / its directory / its working
-    // directory are admin-only writable (see SETUP.md). Fail here with a clear message
-    // instead of letting the task start and silently refuse.
-    match prepare_launch(&target_path) {
-        Ok(spec) => {
-            // Hand everything to the scheduled task through $(Arg0):
-            //   "<record name>|<launch key>|<relative target>|<expanded exe>|<workdir or empty>"
-            // The trigger runs with the triggering user's environment, so %VAR% is expanded
-            // here; SessionLauncher never expands variables.
-            let payload = format!(
-                "{}|{}|{}|{}|{}",
-                name,
-                keyfile.key,
-                rel,
-                spec.exe,
-                spec.workdir.unwrap_or_default()
-            );
-            match com::run_task_with_arg(&keyfile.task, &payload) {
-                Ok(()) => {
-                    let _ = writeln!(
-                        std::io::stdout(),
-                        "已触发 '{}': {}",
-                        keyfile.task,
-                        rel
-                    );
-                    std::process::exit(0);
-                }
-                Err(e) => fail(
-                    4,
-                    &format!(
-                        "触发任务失败: {}\n\n请确认记录未被修改（任务 '{}' 存在且参数以 \"$(Arg0)\" 结尾），并检查管理端健康检查。",
-                        e, keyfile.task
-                    ),
-                ),
-            }
-        }
-        Err(e) => fail(
+    // The relative target must be an admin-only `.exe`/`.lnk` inside the record folder.
+    // Shortcut targets and environment variables are resolved later by SessionLauncher
+    // itself; the trigger never sends any pre-resolved path.
+    if let Err(e) = verify_admin_only_file(&target_path) {
+        fail(
             3,
             &format!(
-                "目标未通过安全校验:\n{}\n\n请管理员按 SETUP.md 收紧该目录权限/修正快捷方式后重试。",
+                "目标未通过安全校验:\n{}\n\n请管理员按 SETUP.md 收紧该目录权限后重试。",
                 e
+            ),
+        );
+    }
+    let payload = format!("{}|{}|{}", name, keyfile.key, rel);
+    match com::run_task_with_arg(&keyfile.task, &payload) {
+        Ok(()) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "已触发 '{}': {}",
+                keyfile.task,
+                rel
+            );
+            std::process::exit(0);
+        }
+        Err(e) => fail(
+            4,
+            &format!(
+                "触发任务失败: {}\n\n请确认记录未被修改（任务 '{}' 存在且参数以 \"$(Arg0)\" 结尾），并检查管理端健康检查。",
+                e, keyfile.task
             ),
         ),
     }

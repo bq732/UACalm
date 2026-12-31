@@ -69,8 +69,8 @@ UACalm 是一款轻量级、基于策略的 Windows 应用提权管理工具。�
 - 管理端监控专用安装目录内的文件和子目录。对可安全处理的项目，移除非受信任账户的写入权限，并将不受信任的所有者改为 Administrators。安装根目录本身和快捷方式指向的外部目录不会被自动修改。移入文件前请核实来源并备份。
 - 无法安全处理的重解析点、多重硬链接、被占用的文件或特殊权限项会提示异常。请按目标旁的完整路径核对权限。
 - 推荐使用管理端生成的桌面快捷方式。以 Windows 磁盘清理为例，在「系统工具」记录下放入指向 `%SystemRoot%\System32\cleanmgr.exe` 的快捷方式 `records\系统工具\磁盘清理.lnk`，无需复制系统文件。
-- 需要运行 PowerShell 脚本时，可以在记录目录放一个指向 PowerShell 的快捷方式，并把脚本路径写在快捷方式参数里（例如 `-NoProfile -ExecutionPolicy Bypass -File "D:\脚本\维护.ps1"`）。快捷方式可以指向系统自带的 `powershell.exe`，也可以指向 Store 版 PowerShell 7 的 `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`：对于这种 WindowsApps 应用执行别名，程序会解析出 `Program Files\WindowsApps` 下的真实 `pwsh.exe` 并按与 EXE 相同的权限规则校验后再启动，不直接信任位于用户可写目录的别名文件。脚本文件本身的权限由快捷方式参数决定，需自行确保只使用管理员维护的可信脚本。
-- 也可在安装目录打开 PowerShell，运行 `.\runtime\SessionTrigger.exe "系统工具\磁盘清理.lnk"`。参数从记录名开始，省略 `records\` 前缀。只传 `"系统工具"` 可列出该记录的候选目标。触发成功仅表示已提交请求，启动器还会复核记录、凭证和目标。
+- 需要运行 PowerShell 脚本时，可以在记录目录放一个指向 PowerShell 的快捷方式，并把脚本路径写在快捷方式参数里（例如 `-NoProfile -ExecutionPolicy Bypass -File "D:\脚本\维护.ps1"`）。**不要指向 Microsoft Store / MSIX 打包版 PowerShell（`%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`）或 `Program Files\WindowsApps` 下的程序**：MSIX 包文件的执行权限依赖包身份，提权后的普通进程没有包身份，会因 `hostfxr.dll` 等依赖加载被拒绝访问而闪退；启动器会直接拒绝这类目标。请使用 MSI 安装的 PowerShell 7（如 `C:\Program Files\PowerShell\7\pwsh.exe`）或系统自带的 Windows PowerShell 5.1。快捷方式目标、工作目录中的环境变量由启动器使用当前登录用户令牌展开。脚本文件本身的权限由快捷方式参数决定，需自行确保只使用管理员维护的可信脚本。
+- 也可在安装目录打开 PowerShell，运行 `.\runtime\SessionTrigger.exe "系统工具\磁盘清理.lnk"`。参数从记录名开始，省略 `records\` 前缀。只传 `"系统工具"` 可列出该记录的候选目标。触发器只校验相对目标属于该记录的管理员白名单目录并提交记录名、启动密钥和相对目标；快捷方式、环境变量和最终程序路径全部由启动器重新解析和校验（应用执行别名不支持提权启动，会被拒绝），触发成功仅表示请求已提交。
 - **工作目录** 在两种模式下相同。直接启动 EXE 或记录内的快捷方式未填写「起始位置」时，启动器显式使用最终 EXE 所在的已校验目录。快捷方式填写了「起始位置」时优先使用该目录，校验失败就停止启动。桌面快捷方式和计划任务自身的 `runtime\` 起始位置只用于运行触发器或启动器。
 
 **健康检查** 核对安装目录、记录目录、清单权限、共用运行时版本、记录凭证内容及权限、账户身份和策略，以及计划任务的账户、登录类型、运行级别、操作、工作目录、所有者和 DACL。检查结果反映当前状态，实际启动还会重新校验。

@@ -156,6 +156,10 @@ fn audit_event(msg: &str, debug: bool) -> Option<&'static str> {
         "operation.warning"
     } else if msg.starts_with("Launched ELEVATED") {
         "launch.success"
+    } else if msg.starts_with("Launch token strategy: existing-admin") {
+        "launch.token.existing-admin"
+    } else if msg.starts_with("Launch token strategy: s4u") {
+        "launch.token.s4u"
     } else if msg.starts_with("SessionLauncher starting") {
         "launch.request"
     } else if debug && msg.starts_with("Shortcut") {
@@ -1034,6 +1038,20 @@ fn is_local_absolute(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
+
+/// A `%VAR%` shortcut target must end with a literal `.exe` file name (not a variable that
+/// expands to the whole executable path), so a user-controlled environment variable cannot
+/// redirect the target to an arbitrary admin-only program.
+fn template_has_literal_exe(raw: &str) -> bool {
+    let tail = raw.rsplit('%').next().unwrap_or("");
+    if !tail.to_lowercase().ends_with(".exe") {
+        return false;
+    }
+    match tail.rfind(|c| c == '\\' || c == '/') {
+        Some(pos) => tail.len() > pos + 1 + 4,
+        None => false,
+    }
+}
 /// Expand `%VAR%` using the CURRENT process environment. SessionTrigger runs as the standard
 /// user PR, so PR's system + user variables are used. SessionLauncher never calls this.
 pub fn expand_env_current(s: &str) -> Result<String, String> {
@@ -1057,166 +1075,39 @@ fn eq_path_str(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// Match an expanded path against a shortcut template that may contain `%VAR%` placeholders.
-/// Each `%VAR%` is a wildcard; literal parts must appear in order (anchored at both ends
-/// when the template does not start/end with a variable); comparison is case-insensitive.
-pub fn template_matches(raw: &str, expanded: &str) -> bool {
-    enum Piece {
-        Lit(String),
-        Wild,
-    }
-    let raw_l = raw.to_lowercase();
-    let s = expanded.to_lowercase();
-    let bytes = raw_l.as_bytes();
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut i = 0usize;
-    let mut lit_start = 0usize;
-    let mut wildcards = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(rel) = raw_l[i + 1..].find('%') {
-                let end = i + 1 + rel;
-                if end > i + 1 {
-                    pieces.push(Piece::Lit(raw_l[lit_start..i].to_string()));
-                    pieces.push(Piece::Wild);
-                    wildcards += 1;
-                    i = end + 1;
-                    lit_start = i;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    if wildcards == 0 {
-        return raw_l == s;
-    }
-    pieces.push(Piece::Lit(raw_l[lit_start..].to_string()));
+/// True when `path` is in the per-user `...\Microsoft\WindowsApps\` app execution alias
+/// folder. Aliases are intentionally unsupported: they resolve to MSIX package binaries
+/// under `Program Files\WindowsApps`, which cannot run elevated without package identity.
+fn is_windows_apps_alias_path(path: &Path) -> bool {
+    display_path(path)
+        .to_lowercase()
+        .contains("\\microsoft\\windowsapps\\")
+}
 
-    let mut pos = 0usize;
-    let mut idx = 0usize;
-    for p in &pieces {
-        if let Piece::Lit(l) = p {
-            if !l.is_empty() {
-                if idx == 0 {
-                    if !s[pos..].starts_with(l.as_str()) {
-                        return false;
-                    }
-                    pos += l.len();
-                } else if let Some(k) = s[pos..].find(l.as_str()) {
-                    pos += k + l.len();
-                } else {
-                    return false;
-                }
-            }
-        }
-        idx += 1;
-    }
-    if !raw_l.ends_with('%') && pos != s.len() {
+/// True when `path` (canonical) is a file inside `%ProgramFiles%\WindowsApps\...`.
+fn is_windows_apps_exe(path: &Path) -> bool {
+    let Some(pf) = std::env::var_os("ProgramFiles") else {
         return false;
-    }
-    true
-}
-
-/// Resolve a Windows app execution alias (e.g. the per-user
-/// `...\Microsoft\WindowsApps\pwsh.exe` reparse point) to the real packaged executable
-/// under `Program Files\WindowsApps`. The alias sits in a user-writable folder, so only
-/// the resolved target is validated and launched.
-fn app_exec_alias_target(path: &Path) -> Option<PathBuf> {
-    let w = to_wide(&display_path(path));
-    let handle = unsafe {
-        CreateFileW(
-            w.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_ALL,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
     };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_GET_REPARSE_POINT,
-            std::ptr::null_mut(),
-            0,
-            buf.as_mut_ptr() as *mut c_void,
-            buf.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    unsafe { CloseHandle(handle) };
-    if ok == 0 || returned < 12 {
-        return None;
-    }
-    let tag = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-    if tag != IO_REPARSE_TAG_APPEXECLINK {
-        return None;
-    }
-    // After the 8-byte reparse header: version (u32) + NUL-separated UTF-16 strings.
-    // The third string is the full packaged executable path.
-    let data = &buf[8..returned as usize];
-    if data.len() < 4 {
-        return None;
-    }
-    let mut strings: Vec<String> = Vec::new();
-    let mut cur: Vec<u16> = Vec::new();
-    let mut i = 4;
-    while i + 1 < data.len() {
-        let unit = u16::from_le_bytes([data[i], data[i + 1]]);
-        i += 2;
-        if unit == 0 {
-            if cur.is_empty() {
-                break;
-            }
-            strings.push(String::from_utf16_lossy(&cur));
-            cur.clear();
-        } else {
-            cur.push(unit);
-        }
-    }
-    let exe = PathBuf::from(strings.get(2)?);
-    exe.is_file().then_some(exe)
+    let pf_path = PathBuf::from(pf);
+    let pf_disp = std::fs::canonicalize(&pf_path)
+        .map(|p| display_path(&p))
+        .unwrap_or_else(|_| display_path(&pf_path));
+    let prefix = format!(
+        "{}\\windowsapps\\",
+        pf_disp.trim_end_matches('\\').to_lowercase()
+    );
+    display_path(path).to_lowercase().starts_with(&prefix)
 }
 
-/// Resolve a program path for validation/launch. Returns the canonical executable and
-/// whether an app execution alias was resolved to its packaged target.
-pub fn resolve_program_path(path: &Path) -> Result<(PathBuf, bool), String> {
-    match std::fs::canonicalize(path) {
-        Ok(canon) => Ok((canon, false)),
-        Err(original) => match app_exec_alias_target(path) {
-            Some(real) => {
-                let canon = std::fs::canonicalize(&real).map_err(|e| {
-                    format!(
-                        "app execution alias target '{}' not accessible: {}",
-                        display_path(&real),
-                        e
-                    )
-                })?;
-                Ok((canon, true))
-            }
-            None => Err(format!(
-                "'{}' not accessible: {}",
-                display_path(path),
-                original
-            )),
-        },
-    }
-}
-
-/// Trigger-side preparation: resolve `target` (`.exe` or `.lnk` under record folder), expand
-/// environment variables inside the shortcut with the CURRENT user's environment (PR),
-/// and run the ACL trust checks. Returns what SessionTrigger hands to the task:
-/// Arg0 = relative target, Arg1 = expanded program path, Arg2 = expanded working directory
-/// (empty when the shortcut has none).
-pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
+/// Resolve `target` (`.exe` or `.lnk` under the admin-only record folder) and run the ACL
+/// trust checks. Environment variables inside a shortcut are expanded with `expand`:
+/// the current process for manager/trigger pre-checks, or the requesting user's token in
+/// SessionLauncher (the authoritative check).
+fn resolve_launch(
+    target: &Path,
+    expand: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<LaunchSpec, String> {
     let ext = target
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -1257,8 +1148,13 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
             lnk_s
         ));
     }
-    // Expand environment variables as the current user (PR), then validate the real path.
-    let tgt = expand_env_current(&tgt_raw)?;
+    if tgt_raw.contains('%') && !template_has_literal_exe(&tgt_raw) {
+        return Err(format!(
+            "shortcut '{}' target '{}' must end with a literal .exe file name after the environment variable",
+            lnk_s, tgt_raw
+        ));
+    }
+    let tgt = expand(&tgt_raw)?;
     if tgt.contains('%') {
         return Err(format!(
             "environment variable in shortcut target '{}' cannot be expanded (result '{}')",
@@ -1282,12 +1178,24 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
             lnk_s, tgt
         ));
     }
-    let (exe_c, alias) = resolve_program_path(&tp)
+    if is_windows_apps_alias_path(&tp) {
+        return Err(format!(
+            "shortcut '{}' target '{}' is an app execution alias under Microsoft\\WindowsApps; aliases are not supported for elevated launches. Use a non-packaged program such as PowerShell 7 installed via MSI (e.g. C:\\Program Files\\PowerShell\\7\\pwsh.exe) or Windows PowerShell 5.1 instead.",
+            lnk_s, tgt
+        ));
+    }
+    let exe_c = std::fs::canonicalize(&tp)
         .map_err(|e| format!("shortcut target '{}' not accessible: {}", tgt, e))?;
     let exe_s = display_path(&exe_c);
     if !is_local_absolute(&exe_s) {
         return Err(format!(
             "shortcut '{}' target '{}' is not a local path",
+            lnk_s, exe_s
+        ));
+    }
+    if is_windows_apps_exe(&exe_c) {
+        return Err(format!(
+            "shortcut '{}' target '{}' is a packaged WindowsApps/MSIX program; MSIX packages cannot run elevated this way because their files require package identity (ERROR_ACCESS_DENIED loading dependencies). Use PowerShell 7 installed via MSI (e.g. C:\\Program Files\\PowerShell\\7\\pwsh.exe) or Windows PowerShell 5.1 as the shortcut target instead.",
             lnk_s, exe_s
         ));
     }
@@ -1297,17 +1205,21 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
             lnk_s, e
         )
     })?;
-    // The payload carries the expanded shortcut target (the alias path for app execution
-    // aliases) so the launcher can bind it to the shortcut template before resolving it
-    // to the validated packaged executable.
-    let program = if alias { tgt.clone() } else { exe_s.clone() };
+    // A normal path must itself sit in an admin-only directory; a symlink/junction in a
+    // user-writable folder could otherwise redirect a %VAR% expansion elsewhere.
+    verify_admin_only_file(&tp).map_err(|e| {
+        format!(
+            "shortcut '{}' target '{}' rejected — it must be writable only by Administrators/SYSTEM/TrustedInstaller: {}",
+            lnk_s, tgt, e
+        )
+    })?;
 
     // Working directory (explicit only): default (None) means "program directory".
     let wd_raw = sc.workdir.trim().to_string();
     let workdir = if wd_raw.is_empty() {
         None
     } else {
-        let wd_lnk = expand_env_current(&wd_raw)?;
+        let wd_lnk = expand(&wd_raw)?;
         if wd_lnk.contains('%') {
             return Err(format!(
                 "environment variable in shortcut working directory '{}' cannot be expanded (result '{}')",
@@ -1360,257 +1272,44 @@ pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
         workdir.as_deref().unwrap_or("(program directory)")
     ));
     Ok(LaunchSpec {
-        exe: program,
+        exe: exe_s,
         cmdline,
         workdir,
     })
 }
 
-/// Launcher-side validation of what SessionTrigger passed through `$(Arg0)`:
-///   target  : the `.exe` / `.lnk` inside record folder (Arg0's relative part)
-///   exe_abs : program path, ALREADY expanded by SessionTrigger
-///   wd_abs  : working directory, ALREADY expanded by SessionTrigger (empty = none)
-///
-/// SessionLauncher never expands environment variables: any `%` in exe_abs / wd_abs is
-/// rejected outright. The paths are ACL-checked again here and must correspond to the
-/// admin-authored target/shortcut (exact match, or template match against `%VAR%`).
-pub fn build_launch_from_request(
-    target: &Path,
-    exe_abs: &str,
-    wd_abs: &str,
-) -> Result<LaunchSpec, String> {
-    let exe_abs = exe_abs.trim();
-    let wd_abs = wd_abs.trim();
-    if exe_abs.is_empty() {
-        return Err("missing expanded program path in request (Arg1 part is empty)".to_string());
+/// Expand `%VAR%` for the account owning `token` (the interactive user who requested the
+/// launch) without touching the launcher's own process environment.
+pub fn expand_env_token(token: HANDLE, s: &str) -> Result<String, String> {
+    if !s.contains('%') {
+        return Ok(s.to_string());
     }
-    if exe_abs.contains('%') {
-        return Err(format!(
-            "environment variable is not allowed here — the program path must already be expanded by SessionTrigger: '{}'",
-            exe_abs
-        ));
-    }
-    if wd_abs.contains('%') {
-        return Err(format!(
-            "environment variable is not allowed here — the working directory must already be expanded by SessionTrigger: '{}'",
-            wd_abs
-        ));
-    }
-    if !is_local_absolute(exe_abs) {
-        return Err(format!(
-            "program path '{}' is not a local absolute path",
-            exe_abs
-        ));
-    }
-
-    let ext = target
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-
-    if ext == "exe" {
-        verify_admin_only_file(target)
-            .map_err(|e| format!("program rejected (must be admin-only writable): {}", e))?;
-        let tc = std::fs::canonicalize(target)
-            .map_err(|e| format!("target '{}' not accessible: {}", display_path(target), e))?;
-        let tc_s = display_path(&tc);
-        let ec = std::fs::canonicalize(PathBuf::from(exe_abs))
-            .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
-        let ec_s = display_path(&ec);
-        if !eq_path_str(&tc_s, &ec_s) {
-            return Err(format!(
-                "program path argument '{}' does not match the .exe target '{}'",
-                exe_abs, tc_s
-            ));
-        }
-        if !wd_abs.is_empty() {
-            return Err(
-                "unexpected working directory argument for a plain .exe target".to_string(),
-            );
-        }
-        let exe_wide: Vec<u16> = tc_s.encode_utf16().collect();
-        let cmdline = join_args(&[exe_wide]);
-        log(&format!(
-            "Program in record folder passed admin-only check: {}",
-            tc_s
-        ));
-        return Ok(LaunchSpec {
-            exe: tc_s,
-            cmdline,
-            workdir: None,
-        });
-    }
-
-    // ---- .lnk ---------------------------------------------------------------
-    verify_admin_only_file(target).map_err(|e| {
-        format!(
-            "shortcut rejected (record folder must be admin-only writable): {}",
-            e
-        )
-    })?;
-    let lnk_s = display_path(target);
-    let sc = crate::com::resolve_shortcut(&lnk_s)
-        .map_err(|e| format!("cannot resolve shortcut '{}': {}", lnk_s, e))?;
-
-    let raw_t = sc.target.trim().to_string();
-    if raw_t.is_empty() {
-        return Err(format!(
-            "shortcut '{}' has no file-system target (only real .exe programs are allowed)",
-            lnk_s
-        ));
-    }
-
-    // Validate the supplied expanded program path: .exe, exists, ACL trusted.
-    let ep = PathBuf::from(exe_abs);
-    let ext_e = ep
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if ext_e != "exe" {
-        return Err(format!("program path '{}' is not an .exe program", exe_abs));
-    }
-    let (ec, _) = resolve_program_path(&ep)
-        .map_err(|e| format!("program path '{}' not accessible: {}", exe_abs, e))?;
-    let ec_s = display_path(&ec);
-    if !is_local_absolute(&ec_s) {
-        return Err(format!("program path '{}' is not a local path", ec_s));
-    }
-    verify_admin_only_file(&ec).map_err(|e| {
-        format!(
-            "program rejected — it must be writable only by Administrators/SYSTEM/TrustedInstaller: {}",
-            e
-        )
-    })?;
-
-    // Bind the expanded program path to the admin-authored shortcut.
-    if raw_t.contains('%') {
-        if !template_matches(&raw_t, exe_abs) {
-            return Err(format!(
-                "expanded program path '{}' does not match shortcut target template '{}'",
-                exe_abs, raw_t
-            ));
-        }
-    } else {
-        if !is_local_absolute(&raw_t) {
-            return Err(format!(
-                "shortcut '{}' target '{}' is not a local absolute path",
-                lnk_s, raw_t
-            ));
-        }
-        let rt = PathBuf::from(&raw_t);
-        let ext_r = rt
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if ext_r != "exe" {
-            return Err(format!(
-                "shortcut '{}' target '{}' is not an .exe program",
-                lnk_s, raw_t
-            ));
-        }
-        let (rc, _) = resolve_program_path(&rt)
-            .map_err(|e| format!("shortcut target '{}' not accessible: {}", raw_t, e))?;
-        let rc_s = display_path(&rc);
-        if !eq_path_str(&rc_s, &ec_s) {
-            return Err(format!(
-                "program path argument '{}' does not match shortcut target '{}'",
-                exe_abs, rc_s
-            ));
-        }
-    }
-
-    // Bind the working directory to the shortcut's own setting.
-    let raw_w = sc.workdir.trim().to_string();
-    let workdir = if raw_w.is_empty() {
-        if !wd_abs.is_empty() {
-            return Err("unexpected working directory argument (shortcut has none)".to_string());
-        }
-        None
-    } else {
-        if wd_abs.is_empty() {
-            return Err(format!(
-                "missing expanded working directory argument for shortcut working directory '{}'",
-                raw_w
-            ));
-        }
-        if !is_local_absolute(wd_abs) {
-            return Err(format!(
-                "working directory '{}' is not a local absolute path",
-                wd_abs
-            ));
-        }
-        let wc = std::fs::canonicalize(PathBuf::from(wd_abs))
-            .map_err(|e| format!("working directory '{}' not accessible: {}", wd_abs, e))?;
-        if !wc.is_dir() {
-            return Err(format!("working directory '{}' is not a directory", wd_abs));
-        }
-        let wc_s = display_path(&wc);
-        if raw_w.contains('%') {
-            if !template_matches(&raw_w, &wc_s) {
-                return Err(format!(
-                    "expanded working directory '{}' does not match shortcut template '{}'",
-                    wc_s, raw_w
-                ));
-            }
-        } else {
-            if !is_local_absolute(&raw_w) {
-                return Err(format!(
-                    "shortcut '{}' working directory '{}' is not a local absolute path",
-                    lnk_s, raw_w
-                ));
-            }
-            let rw = std::fs::canonicalize(PathBuf::from(&raw_w)).map_err(|e| {
-                format!(
-                    "shortcut '{}' working directory '{}' not accessible: {}",
-                    lnk_s, raw_w, e
-                )
-            })?;
-            if !rw.is_dir() {
-                return Err(format!(
-                    "shortcut '{}' working directory '{}' is not a directory",
-                    lnk_s, raw_w
-                ));
-            }
-            let rw_s = display_path(&rw);
-            if !eq_path_str(&rw_s, &wc_s) {
-                return Err(format!(
-                    "working directory argument '{}' does not match shortcut working directory '{}'",
-                    wd_abs, rw_s
-                ));
-            }
-        }
-        verify_admin_only_dir(&wc).map_err(|e| {
-            format!(
-                "working directory rejected (must be admin-only writable): {}",
-                e
-            )
-        })?;
-        Some(wc_s)
+    let src = to_wide(s);
+    let mut buf = vec![0u16; 32768];
+    let ok = unsafe {
+        ExpandEnvironmentStringsForUserW(token, src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
     };
-
-    // Command line: "exe" + raw arguments authored in the shortcut.
-    let mut cmdline: Vec<u16> = Vec::new();
-    let exe_wide: Vec<u16> = ec_s.encode_utf16().collect();
-    quote_into(&exe_wide, &mut cmdline);
-    let args = sc.args.trim();
-    if !args.is_empty() {
-        cmdline.push(b' ' as u16);
-        cmdline.extend(args.encode_utf16());
+    if ok == 0 {
+        return Err(format!(
+            "ExpandEnvironmentStringsForUserW('{}') failed: {}",
+            s,
+            last_error_string()
+        ));
     }
-    cmdline.push(0);
+    Ok(from_wide_slice(&buf))
+}
 
-    log(&format!(
-        "Shortcut '{}' resolved to program '{}' (args: {}, workdir: {})",
-        lnk_s,
-        ec_s,
-        if args.is_empty() { "none" } else { args },
-        workdir.as_deref().unwrap_or("(program directory)")
-    ));
-    Ok(LaunchSpec {
-        exe: ec_s,
-        cmdline,
-        workdir,
-    })
+/// Pre-check from SessionTrigger / manager: resolve using the current process environment.
+pub fn prepare_launch(target: &Path) -> Result<LaunchSpec, String> {
+    resolve_launch(target, &expand_env_current)
+}
+
+/// Authoritative resolution in SessionLauncher (SYSTEM): shortcuts and `%VAR%` templates are
+/// expanded with the interactive requesting user's token; WindowsApps/MSIX targets and app
+/// execution aliases are rejected. Only the relative target comes from the untrusted
+/// trigger payload; no pre-expanded path or working directory is accepted from it.
+pub fn resolve_launch_target(target: &Path, user_token: HANDLE) -> Result<LaunchSpec, String> {
+    resolve_launch(target, &|s| expand_env_token(user_token, s))
 }
 #[cfg(test)]
 mod tests {
@@ -1645,51 +1344,28 @@ mod tests {
     }
 
     #[test]
-    fn template_matching() {
-        assert!(template_matches(
-            r"D:\Games\A\app.exe",
-            r"d:\games\a\app.exe"
+    fn env_shortcut_target_needs_literal_exe_suffix() {
+        assert!(template_has_literal_exe(
+            r"%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe"
         ));
-        assert!(!template_matches(
-            r"D:\Games\A\app.exe",
-            r"D:\Games\B\app.exe"
-        ));
-        // variable at the start
-        assert!(template_matches(
-            r"%SystemRoot%\System32\cmd.exe",
-            r"C:\WINDOWS\System32\cmd.exe"
-        ));
-        assert!(!template_matches(
-            r"%SystemRoot%\System32\cmd.exe",
-            r"C:\WINDOWS\System32\cmd.exe.bak"
-        ));
-        assert!(!template_matches(
-            r"%SystemRoot%\System32\cmd.exe",
-            r"C:\WINDOWS\System64\cmd.exe"
-        ));
-        // variable in the middle
-        assert!(template_matches(
-            r"D:\Apps\%APPHOME%\bin\app.exe",
-            r"D:\Apps\My App\bin\app.exe"
-        ));
-        assert!(!template_matches(
-            r"D:\Apps\%APPHOME%\bin\app.exe",
-            r"E:\Apps\My App\bin\app.exe"
-        ));
-        // variable at the end
-        assert!(template_matches(
-            r"%APPHOME%\LauncherCore.exe",
-            r"D:\Tools\LauncherCore.exe"
-        ));
-        assert!(!template_matches(
-            r"%APPHOME%\LauncherCore.exe",
-            r"D:\Tools\Other.exe"
-        ));
-        // two variables
-        assert!(template_matches(
-            r"%SystemDrive%\%DIRNAME%\tool.exe",
-            r"C:\SomeDir\tool.exe"
-        ));
+        assert!(template_has_literal_exe(r"%SystemRoot%\System32\cleanmgr.exe"));
+        assert!(!template_has_literal_exe(r"%APPHOME%"));
+        assert!(!template_has_literal_exe(r"%APPHOME%\"));
+        assert!(!template_has_literal_exe(r"%APPHOME%\app"));
+        assert!(!template_has_literal_exe(r"%APPHOME%app.exe"));
+    }
+
+    #[test]
+    fn windows_apps_alias_targets_are_rejected() {
+        assert!(is_windows_apps_alias_path(Path::new(
+            r"C:\Users\PBQ\AppData\Local\Microsoft\WindowsApps\pwsh.exe"
+        )));
+        assert!(!is_windows_apps_alias_path(Path::new(
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        )));
+        assert!(!is_windows_apps_alias_path(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        )));
     }
 
     #[test]
